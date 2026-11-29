@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/mcp-vol",
     "crates/mcp-vol-cli",
+    "crates/mcp-vol-wasm",
 ]
 
 [workspace.package]
@@ -12,6 +13,7 @@ rust-version = "1.82"
 license = "MIT OR Apache-2.0"
 authors = ["Utku Volkan Uzunhan"]
 repository = "https://github.com/utkuvolkanuzunhan/MCP-vol"
+homepage = "https://github.com/utkuvolkanuzunhan/MCP-vol"
 keywords = ["mcp", "rmcp", "linter", "bm25", "ai-agent"]
 categories = ["development-tools", "development-tools::testing", "text-processing"]
 
@@ -22,3 +24,8 @@ serde_json = "1.0"
 thiserror = "2.0"
 clap = { version = "4.5", features = ["derive"] }
 rmcp = { version = "3.12", default-features = false }
+
+# Smaller prebuilt binaries for GitHub Releases, npm and PyPI (no debug symbols).
+[profile.release]
+strip = true
+lto = "thin"

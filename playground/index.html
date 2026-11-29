@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mcp-vol playground: lint MCP tools in your browser</title>
+  <meta name="description" content="Paste an MCP tools/list response or server source and get a 1-5 quality score, VOL rule findings and exact fix hints. Runs locally in WebAssembly: no install, no LLM, nothing uploaded.">
+  <meta property="og:title" content="mcp-vol playground: lint MCP tools in your browser">
+  <meta property="og:description" content="Score any MCP tool catalog in milliseconds. 24 deterministic rules, RFC 6902 auto-fixes, zero LLM calls. Runs entirely in your browser.">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2316a34a'/%3E%3Cpath d='M8 17l5 5 11-12' stroke='white' stroke-width='3.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="wrap top-row">
+      <a class="brand" href="./">
+        <span class="logo" aria-hidden="true">✓</span>
+        <span>mcp-vol <span class="muted">playground</span></span>
+      </a>
+      <nav class="links">
+        <a href="https://github.com/utkuvolkanuzunhan/MCP-vol#built-in-rules-vol001vol024">Rules</a>
+        <a href="https://docs.rs/mcp-vol">Docs</a>
+        <a class="gh" href="https://github.com/utkuvolkanuzunhan/MCP-vol">★ GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <h1>Will agents pick the right tool?</h1>
+      <p class="lede">Paste an MCP <code>tools/list</code> response or your server source. You get a 1&ndash;5 score, every <code>VOL</code> finding with the exact field to edit, and mechanical auto-fixes. It runs locally in WebAssembly: no install, no LLM, nothing leaves your browser.</p>
+    </section>
+
+    <section class="workbench">
+      <div class="panel input-panel">
+        <div class="toolbar">
+          <label class="field">
+            <span>Input</span>
+            <select id="mode">
+              <option value="0">tools/list JSON</option>
+              <option value="1">Rust (rmcp)</option>
+              <option value="2">TypeScript / JS</option>
+              <option value="3">Python (FastMCP)</option>
+              <option value="4">Go (mcp-go / go-sdk)</option>
+            </select>
+          </label>
+          <label class="field grow">
+            <span>Example</span>
+            <select id="example"></select>
+          </label>
+        </div>
+        <textarea id="input" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="MCP tools or source code to audit"></textarea>
+        <div class="actions">
+          <button id="run" class="primary" type="button" disabled>Audit</button>
+          <button id="share" type="button" disabled>Copy share link</button>
+          <span id="status" class="muted small" role="status">Loading the auditor…</span>
+        </div>
+      </div>
+
+      <div class="panel output-panel" id="output" aria-live="polite">
+        <div class="empty muted">Results appear here.</div>
+      </div>
+    </section>
+
+    <section class="cta">
+      <div>
+        <h2>Gate it in CI</h2>
+        <p class="muted">Same engine, same result on every run. SARIF with <code>file:line:column</code>, a drop-in GitHub Action, and live <code>stdio</code> / HTTP checks.</p>
+      </div>
+      <pre class="cmd"><code>cargo binstall mcp-vol-cli
+mcp-vol check tools.json --format text
+mcp-vol scan ./src --format sarif > mcp-vol.sarif
+mcp-vol fix tools.json --min-confidence high --write</code></pre>
+    </section>
+  </main>
+
+  <footer class="wrap foot muted small">
+    <span>MIT OR Apache-2.0 · Example catalogs are snapshots of the official <a href="https://github.com/modelcontextprotocol/servers">MCP reference servers</a> (MIT).</span>
+    <span id="engine-version"></span>
+  </footer>
+
+  <script src="app.js" type="module"></script>
+</body>
+</html>

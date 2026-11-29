@@ -3,6 +3,8 @@
 **Clippy / Ruff for MCP tools.** A zero-LLM, deterministic linter and CI gate for Model Context Protocol tool definitions.
 It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with **$0 API cost** and the same result on every run.
 
+**[▶ Try it in your browser](https://utkuvolkanuzunhan.github.io/MCP-vol/)**: paste a `tools/list` response or server source and get the score, findings and fix hints instantly. Runs locally in WebAssembly, nothing is uploaded.
+
 [![CI](https://github.com/utkuvolkanuzunhan/MCP-vol/actions/workflows/ci.yml/badge.svg)](https://github.com/utkuvolkanuzunhan/MCP-vol/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/mcp-vol.svg)](https://crates.io/crates/mcp-vol)
 [![docs.rs](https://docs.rs/mcp-vol/badge.svg)](https://docs.rs/mcp-vol)
@@ -10,15 +12,20 @@ It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](#architecture--minimal-dependencies)
 
+<p align="center">
+  <img src="docs/demo/demo.gif" alt="mcp-vol scanning a Python FastMCP server: the scan fails with VOL002 and VOL009 errors and file:line locations, then a live stdio check of a clean server passes with 5.00/5.00" width="900">
+</p>
+
 - **Catches what makes agents pick the wrong tool:** 24 rules (`VOL001`–`VOL024`) for vague purpose, missing parameter docs, contradictory annotations, broken schemas, hidden Unicode, and token bloat.
 - **Works on any MCP server:** JSON catalogs, live `stdio` / Streamable HTTP servers, or a zero-build source scan of Rust (`rmcp`), TypeScript, Python and Go.
 - **Fits CI:** SARIF 2.1.0 with `file:line:column`, a drop-in GitHub Action, and RFC 6902 auto-fixes for mechanical defects.
 - **Tiny core:** 3 dependencies (`serde`, `serde_json`, `thiserror`). No LLM SDK, no async runtime, no HTTP client.
 
 ```bash
-cargo binstall mcp-vol-cli                      # or: cargo install mcp-vol-cli
-mcp-vol check tools.json --format text          # audit a tool catalog
-mcp-vol scan ./src --format sarif > mcp-vol.sarif   # scan source, no build needed
+npx mcp-vol check tools.json --format text           # Node: no install, no Rust toolchain
+uvx mcp-vol scan ./src --format text                 # Python: or `pipx run mcp-vol ...`
+cargo binstall mcp-vol-cli                           # Rust: or `cargo install mcp-vol-cli`
+mcp-vol scan ./src --format sarif > mcp-vol.sarif    # scan source, no build needed
 ```
 
 ```text
@@ -32,7 +39,7 @@ findings: 3 error, 7 warn, 0 info | collisions: 0 | shadowing risks: 0
   Tool 'find_docs' has 1 parameter(s) missing JSON Schema `description`: query.
 ```
 
-More: [Quick Start](#quick-start) · [GitHub Action](#2-drop-in-github-action-actionyml--zero-rust-required) · [Benchmark](#real-world-benchmark-16-official-mcp-reference-servers-115-tools) · [Rules](#built-in-rules-vol001vol024) · [docs.rs](https://docs.rs/mcp-vol)
+More: [Playground](https://utkuvolkanuzunhan.github.io/MCP-vol/) · [Quick Start](#quick-start) · [GitHub Action](#2-drop-in-github-action-actionyml--zero-rust-required) · [Benchmark](#real-world-benchmark-16-official-mcp-reference-servers-115-tools) · [Rules](#built-in-rules-vol001vol024) · [docs.rs](https://docs.rs/mcp-vol)
 
 
 ---
@@ -98,11 +105,25 @@ Auditing all **16 official Model Context Protocol reference servers** ([`benchma
 
 ## Quick Start
 
+### 0. Try It in the Browser (No Install)
+
+The [playground](https://utkuvolkanuzunhan.github.io/MCP-vol/) runs the same auditor compiled to WebAssembly. Paste a `tools/list` JSON or Rust / TypeScript / Python / Go server source, or pick one of the 16 official reference servers, and get the 1–5 score, every `VOL` finding with its JSON pointer and `fix_hint`, the RFC 6902 patches, and the auto-fixed catalog. "Copy share link" encodes the input in the URL so you can send a result to a teammate.
+
 ### 1. CLI (Works with ANY MCP Server: Rust, TypeScript, Python, Go)
 
+Pick whichever package manager you already have. Every channel ships the same prebuilt native binary
+(Linux x64/arm64 static, macOS x64/arm64, Windows x64; `https://` support included):
+
+| You use | Run without installing | Install permanently |
+|---|---|---|
+| Node.js / npm | `npx mcp-vol <command>` | `npm install -g mcp-vol` |
+| Python (uv / pipx / pip) | `uvx mcp-vol <command>` or `pipx run mcp-vol <command>` | `uv tool install mcp-vol` / `pipx install mcp-vol` / `pip install mcp-vol` |
+| Rust / cargo | — | `cargo binstall mcp-vol-cli` (prebuilt) or `cargo install mcp-vol-cli` |
+| Anything else | — | Download an archive from [GitHub Releases](https://github.com/utkuvolkanuzunhan/MCP-vol/releases) |
+
+npm and PyPI packages are published from `v0.2.0` onwards.
+
 ```bash
-# Instant prebuilt binary via cargo-binstall (or compile via `cargo install mcp-vol-cli`)
-cargo binstall mcp-vol-cli
 
 # Bootstrap `.mcp-vol.json` (and optional `tests/mcp_vol_gate.rs` with `--rmcp`)
 mcp-vol init --rmcp
@@ -153,7 +174,7 @@ Downloads the prebuilt release binary in ~1 second (works natively in TypeScript
     sarif-output: mcp-vol.sarif
 ```
 
-**Remote / authenticated servers:** `https://` support is an opt-in build feature (pure-Rust `rustls`, the default build stays dependency-free):
+**Remote / authenticated servers:** prebuilt binaries (npm, PyPI, GitHub Releases / `cargo binstall`), the GitHub Action and the Docker image include `https://` support. From source it is an opt-in build feature (pure-Rust `rustls`; the default `cargo install` build stays dependency-free):
 
 ```bash
 cargo install mcp-vol-cli --features https
@@ -161,7 +182,7 @@ MCP_TOKEN=... mcp-vol check --http https://mcp.example.com/mcp --bearer-token-en
 # Other schemes: --header "X-Api-Key: ..." (repeatable); private CAs: --ca-cert ca.pem
 ```
 
-**pre-commit:** with `mcp-vol` on `PATH` (`cargo binstall mcp-vol-cli`), add the static scan hook to `.pre-commit-config.yaml`:
+**pre-commit:** with `mcp-vol` on `PATH` (`pipx install mcp-vol`, `npm install -g mcp-vol` or `cargo binstall mcp-vol-cli`), add the static scan hook to `.pre-commit-config.yaml`:
 
 ```yaml
 - repo: https://github.com/utkuvolkanuzunhan/MCP-vol
@@ -212,6 +233,8 @@ fn rmcp_tools_pass_selection_audit() {
   }
 }
 ```
+
+Without a global install, use `"command": "npx", "args": ["-y", "mcp-vol", "mcp"]` or `"command": "uvx", "args": ["mcp-vol", "mcp"]`.
 
 A minimal distroless [`Dockerfile`](Dockerfile) (labeled with `io.modelcontextprotocol.server.name="io.github.utkuvolkanuzunhan/mcp-vol"`) is also included for containerized agent runtimes.
 
@@ -283,6 +306,7 @@ cargo run --release -- ../../benchmarks/catalogs/filesystem.json ../../benchmark
 - **`crates/mcp-vol`** (core library, `#![deny(missing_docs)]`): depends **only** on `serde`, `serde_json`, `thiserror`. Zero async runtime, zero HTTP client, zero LLM SDKs. Optional features: `sarif` (default, zero extra deps) and `rmcp` (`rmcp 3.12`, `default-features = false`).
 - **Minimum Rust:** library `1.82`, CLI `1.85` (clap 4.6), library with the `rmcp` feature `1.88` (rmcp 3.12's own minimum).
 - **`crates/mcp-vol-cli`** (`mcp-vol` binary): adds only `clap` plus zero-dependency JSON-RPC 2.0 stdio (`--stdio`) and Streamable HTTP (`--http`, pure `std::net::TcpStream` with `Mcp-Session-Id` & SSE support; TLS only behind the opt-in `https` feature) clients and the 7-tool stdio MCP server (`mcp-vol mcp`).
+- **`crates/mcp-vol-wasm`** (unpublished): a C-ABI wrapper that compiles the core to `wasm32-unknown-unknown` for the [browser playground](https://utkuvolkanuzunhan.github.io/MCP-vol/) (`playground/`, built with `./playground/build.sh`). No `wasm-bindgen`, no extra dependencies beyond the core and `serde_json`.
 
 ---
 
@@ -290,8 +314,9 @@ cargo run --release -- ../../benchmarks/catalogs/filesystem.json ../../benchmark
 
 - AI Agent Index: [`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt) · [`context7.json`](context7.json) · [`skills/mcp-vol-audit/SKILL.md`](skills/mcp-vol-audit/SKILL.md)
 - MCP Registry name: `mcp-name: io.github.utkuvolkanuzunhan/mcp-vol`
-- See [`CONTRIBUTING.md`](CONTRIBUTING.md) for rule design guidelines and the PR checklist.
-- See [`SECURITY.md`](SECURITY.md) for the threat model and vulnerability reporting.
+- Found a false positive, or a defect `mcp-vol` missed? [Open an issue](https://github.com/utkuvolkanuzunhan/MCP-vol/issues/new/choose) with the smallest `tools/list` excerpt that shows it. New here? Look for [`good first issue`](https://github.com/utkuvolkanuzunhan/MCP-vol/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+- See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the development setup, rule design guidelines, and the PR checklist, and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) for community expectations.
+- See [`SECURITY.md`](SECURITY.md) for the threat model and private vulnerability reporting.
 - See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`benchmarks/NOTICE.md`](benchmarks/NOTICE.md) for upstream benchmark catalog attribution.
 
 ```bash
