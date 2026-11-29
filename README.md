@@ -3,12 +3,18 @@
 **Clippy / Ruff for MCP tools.** A zero-LLM, deterministic linter and CI gate for Model Context Protocol tool definitions.
 It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with **$0 API cost** and the same result on every run.
 
+**[▶ Try it in your browser](https://utkuvolkanuzunhan.github.io/MCP-vol/)**: paste a `tools/list` response or server source and get the score, findings and fix hints instantly. Runs locally in WebAssembly, nothing is uploaded.
+
 [![CI](https://github.com/utkuvolkanuzunhan/MCP-vol/actions/workflows/ci.yml/badge.svg)](https://github.com/utkuvolkanuzunhan/MCP-vol/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/mcp-vol.svg)](https://crates.io/crates/mcp-vol)
 [![docs.rs](https://docs.rs/mcp-vol/badge.svg)](https://docs.rs/mcp-vol)
 [![Self-Audit](https://img.shields.io/badge/self--audit-5.00%2F5.00%20Tier%20A-brightgreen.svg)](benchmarks/REPORT.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](https://www.rust-lang.org)
+
+<p align="center">
+  <img src="docs/demo/demo.gif" alt="mcp-vol scanning a Python FastMCP server: the scan fails with VOL002 and VOL009 errors and file:line locations, then a live stdio check of a clean server passes with 5.00/5.00" width="900">
+</p>
 
 - **Catches what makes agents pick the wrong tool:** 24 rules (`VOL001`–`VOL024`) for vague purpose, missing parameter docs, contradictory annotations, broken schemas, hidden Unicode, and token bloat.
 - **Works on any MCP server:** JSON catalogs, live `stdio` / Streamable HTTP servers, or a zero-build source scan of Rust (`rmcp`), TypeScript, Python and Go.
@@ -32,7 +38,7 @@ findings: 3 error, 7 warn, 0 info | collisions: 0 | shadowing risks: 0
   Tool 'find_docs' has 1 parameter(s) missing JSON Schema `description`: query.
 ```
 
-More: [Quick Start](#quick-start) · [GitHub Action](#2-drop-in-github-action-actionyml--zero-rust-required) · [Benchmark](#real-world-benchmark-16-official-mcp-reference-servers-115-tools) · [Rules](#built-in-rules-vol001vol024) · [docs.rs](https://docs.rs/mcp-vol)
+More: [Playground](https://utkuvolkanuzunhan.github.io/MCP-vol/) · [Quick Start](#quick-start) · [GitHub Action](#2-drop-in-github-action-actionyml--zero-rust-required) · [Benchmark](#real-world-benchmark-16-official-mcp-reference-servers-115-tools) · [Rules](#built-in-rules-vol001vol024) · [docs.rs](https://docs.rs/mcp-vol)
 
 
 ---
@@ -65,7 +71,7 @@ Every API, error, and output is engineered for **AI coding agents writing and ex
 - **Multi-server stack composition (`mcp-vol compose`):** Parses `claude_desktop_config.json` / `.mcp.json` / `.cursor/mcp.json`, attributes per-server token/USD share, detects cross-server duplicate & semantic collisions, simulates `<server>_` namespacing, and recommends on-demand deferral
 - **Pre-indexed `Bm25Index` + IR diagnostics:** **39.6 µs/query over 1,000 tools (495.6× faster than stateless BM25)**, per-term/per-field `mcp-vol explain`, graded **NDCG@k** & per-tool accuracy, adversarial sibling eval synthesis (`gen-eval --adversarial`), and side-by-side `compare-rankers`
 - **Deterministic RFC 6902 Auto-Fix (`mcp-vol fix` / `mcp-vol patch` / `apply_patches`):** Mechanically repairs `VOL006`, `VOL007`, `VOL016`, `VOL017`, `VOL018`, `VOL020`, and `VOL021` with verified before/after score lift and guaranteed idempotency
-- **Canonical JSON (default)** with `--compact` single-line output, `--max-findings <N>` caps, structured JSON stderr error envelopes, **10 Draft 2020-12 JSON Schemas (`mcp-vol schema ...`)**, **local Streamable HTTP (`--http`)** + hardened `--stdio` inspection, **7-tool self-audited `mcp-vol mcp` server (5.00/5.00 Tier A)**, and distroless **`Dockerfile`**
+- **Canonical JSON (default)** with `--compact` single-line output, `--max-findings <N>` caps, structured JSON stderr error envelopes, **10 Draft 2020-12 JSON Schemas (`mcp-vol schema ...`)**, **Streamable HTTP (`--http`, with `--header` / `--bearer-token-env` auth and opt-in `https` TLS)** + hardened `--stdio` inspection, **7-tool self-audited `mcp-vol mcp` server (5.00/5.00 Tier A)**, and distroless **`Dockerfile`**
 - **Agent discovery ready out of the box:** ships with [`llms.txt`](llms.txt), [`llms-full.txt`](llms-full.txt), [`context7.json`](context7.json), [`server.json`](server.json), [`skills/mcp-vol-audit/SKILL.md`](skills/mcp-vol-audit/SKILL.md), [`AGENTS.md`](AGENTS.md), and fast prebuilt-binary GitHub Action [`action.yml`](action.yml)
 
 ---
@@ -97,6 +103,10 @@ Auditing all **16 official Model Context Protocol reference servers** ([`benchma
 ---
 
 ## Quick Start
+
+### 0. Try It in the Browser (No Install)
+
+The [playground](https://utkuvolkanuzunhan.github.io/MCP-vol/) runs the same auditor compiled to WebAssembly. Paste a `tools/list` JSON or Rust / TypeScript / Python / Go server source, or pick one of the 16 official reference servers, and get the 1–5 score, every `VOL` finding with its JSON pointer and `fix_hint`, the RFC 6902 patches, and the auto-fixed catalog. "Copy share link" encodes the input in the URL so you can send a result to a teammate.
 
 ### 1. CLI (Works with ANY MCP Server: Rust, TypeScript, Python, Go)
 
@@ -151,6 +161,14 @@ Downloads the prebuilt release binary in ~1 second (works natively in TypeScript
     format: markdown
     fail-on: error
     sarif-output: mcp-vol.sarif
+```
+
+**Remote / authenticated servers:** prebuilt release binaries (`cargo binstall`), the GitHub Action and the Docker image include `https://` support. From source it is an opt-in build feature (pure-Rust `rustls`; the default `cargo install` build stays dependency-free):
+
+```bash
+cargo install mcp-vol-cli --features https
+MCP_TOKEN=... mcp-vol check --http https://mcp.example.com/mcp --bearer-token-env MCP_TOKEN
+# Other schemes: --header "X-Api-Key: ..." (repeatable); private CAs: --ca-cert ca.pem
 ```
 
 **pre-commit:** with `mcp-vol` on `PATH` (`cargo binstall mcp-vol-cli`), add the static scan hook to `.pre-commit-config.yaml`:
@@ -263,12 +281,20 @@ pub trait Ranker: Send + Sync {
 }
 ```
 
+**Local embeddings example:** [`examples/fastembed-ranker`](examples/fastembed-ranker) is a standalone crate (not a workspace member, so `fastembed` / ONNX Runtime never enter `mcp-vol`'s dependency tree) that implements `Ranker` with `fastembed` (`bge-small-en-v1.5`) plus a BM25 + embedding RRF fusion, and prints a side-by-side `compare_rankers` table:
+
+```bash
+cd examples/fastembed-ranker
+cargo run --release -- ../../benchmarks/catalogs/filesystem.json ../../benchmarks/evals/filesystem_eval.json
+```
+
 ---
 
 ## Architecture & Minimal Dependencies
 
 - **`crates/mcp-vol`** (core library, `#![deny(missing_docs)]`): depends **only** on `serde`, `serde_json`, `thiserror`. Zero async runtime, zero HTTP client, zero LLM SDKs. Optional features: `sarif` (default, zero extra deps) and `rmcp` (`rmcp 3.12`, `default-features = false`).
-- **`crates/mcp-vol-cli`** (`mcp-vol` binary): adds only `clap` plus zero-dependency JSON-RPC 2.0 stdio (`--stdio`) and local Streamable HTTP (`--http`, pure `std::net::TcpStream` with `Mcp-Session-Id` & SSE support) clients and the 7-tool stdio MCP server (`mcp-vol mcp`).
+- **`crates/mcp-vol-cli`** (`mcp-vol` binary): adds only `clap` plus zero-dependency JSON-RPC 2.0 stdio (`--stdio`) and Streamable HTTP (`--http`, pure `std::net::TcpStream` with `Mcp-Session-Id` & SSE support; TLS only behind the opt-in `https` feature) clients and the 7-tool stdio MCP server (`mcp-vol mcp`).
+- **`crates/mcp-vol-wasm`** (unpublished): a C-ABI wrapper that compiles the core to `wasm32-unknown-unknown` for the [browser playground](https://utkuvolkanuzunhan.github.io/MCP-vol/) (`playground/`, built with `./playground/build.sh`). No `wasm-bindgen`, no extra dependencies beyond the core and `serde_json`.
 
 ---
 
@@ -276,8 +302,9 @@ pub trait Ranker: Send + Sync {
 
 - AI Agent Index: [`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt) · [`context7.json`](context7.json) · [`skills/mcp-vol-audit/SKILL.md`](skills/mcp-vol-audit/SKILL.md)
 - MCP Registry name: `mcp-name: io.github.utkuvolkanuzunhan/mcp-vol`
-- See [`CONTRIBUTING.md`](CONTRIBUTING.md) for rule design guidelines and the PR checklist.
-- See [`SECURITY.md`](SECURITY.md) for the threat model and vulnerability reporting.
+- Found a false positive, or a defect `mcp-vol` missed? [Open an issue](https://github.com/utkuvolkanuzunhan/MCP-vol/issues/new/choose) with the smallest `tools/list` excerpt that shows it. New here? Look for [`good first issue`](https://github.com/utkuvolkanuzunhan/MCP-vol/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+- See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the development setup, rule design guidelines, and the PR checklist, and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) for community expectations.
+- See [`SECURITY.md`](SECURITY.md) for the threat model and private vulnerability reporting.
 - See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`benchmarks/NOTICE.md`](benchmarks/NOTICE.md) for upstream benchmark catalog attribution.
 
 ```bash

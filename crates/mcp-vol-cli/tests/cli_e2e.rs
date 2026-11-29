@@ -838,3 +838,143 @@ fn cli_check_live_streamable_http_with_session_and_sse_framing() {
     assert_eq!(report["summary"]["tool_count"], 1);
     assert_eq!(report["summary"]["overall_score"], 5.0);
 }
+
+#[test]
+fn cli_check_http_forwards_custom_headers_and_bearer_token_from_env() {
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral localhost port");
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = thread::spawn(move || {
+        let mut seen_auth = Vec::new();
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let req = read_http_request(&mut stream);
+            let header = |name: &str| {
+                req.lines().take_while(|l| !l.is_empty()).find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case(name)
+                        .then(|| v.trim().to_string())
+                })
+            };
+            let auth = header("authorization");
+            let api_key = header("x-api-key");
+            seen_auth.push((auth.clone(), api_key.clone()));
+            let body_start = req.find("\r\n\r\n").map(|p| p + 4).unwrap_or(req.len());
+            let rpc: Value = serde_json::from_str(&req[body_start..]).expect("JSON-RPC body");
+
+            let response = if auth.as_deref() != Some("Bearer e2e-token") {
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                match rpc["method"].as_str() {
+                    Some("initialize") => http_json_response(
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"auth-mock","version":"0.1.0"}}}"#,
+                    ),
+                    Some("tools/list") => http_json_response(
+                        &json!({"jsonrpc": "2.0", "id": rpc["id"], "result": {"tools": [{
+                            "name": "get_cluster_health",
+                            "description": "Reads local cluster health metrics from memory and returns a JSON status payload.",
+                            "inputSchema": { "type": "object" },
+                            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+                        }]}})
+                        .to_string(),
+                    ),
+                    _ => "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                }
+            };
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+        seen_auth
+    });
+
+    let url = format!("http://{addr}/mcp");
+    let output = Command::new(bin())
+        .env("MCP_VOL_E2E_TOKEN", "e2e-token")
+        .args([
+            "check",
+            "--http",
+            &url,
+            "--header",
+            "X-Api-Key: k-123",
+            "--bearer-token-env",
+            "MCP_VOL_E2E_TOKEN",
+        ])
+        .output()
+        .expect("run mcp-vol check --http with auth headers");
+
+    let seen = server_handle.join().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen
+        .iter()
+        .all(|(auth, key)| auth.as_deref() == Some("Bearer e2e-token")
+            && key.as_deref() == Some("k-123")));
+    assert!(
+        output.status.success(),
+        "authenticated HTTP check failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("valid AuditReport JSON");
+    assert_eq!(report["summary"]["tool_count"], 1);
+}
+
+#[test]
+fn cli_rejects_header_injection_and_reserved_headers() {
+    for bad in ["X-Evil: a\r\nHost: other", "Content-Length: 1", "no-colon"] {
+        let output = Command::new(bin())
+            .args(["check", "--http", "http://127.0.0.1:9/mcp", "--header", bad])
+            .output()
+            .expect("run mcp-vol check with invalid --header");
+        assert_eq!(output.status.code(), Some(2), "accepted bad header {bad:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("INVALID_ARGS"));
+    }
+}
+
+#[cfg(not(feature = "https"))]
+#[test]
+fn cli_https_without_feature_explains_how_to_enable_it() {
+    let output = Command::new(bin())
+        .args(["check", "--http", "https://127.0.0.1:9/mcp"])
+        .output()
+        .expect("run mcp-vol check --http https://");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--features https"));
+}
+
+#[cfg(feature = "https")]
+#[test]
+fn cli_https_runs_a_real_tls_handshake() {
+    use std::net::TcpListener;
+    use std::thread;
+
+    // A plain-TCP peer that answers the TLS ClientHello with HTTP proves the TLS path is taken.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral localhost port");
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let output = Command::new(bin())
+        .args([
+            "check",
+            "--http",
+            &format!("https://localhost:{}/mcp", addr.port()),
+        ])
+        .output()
+        .expect("run mcp-vol check --http https://");
+    let _ = server.join();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("TLS"),
+        "expected a TLS error, got: {stderr}"
+    );
+}

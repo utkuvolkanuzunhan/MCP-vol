@@ -46,7 +46,7 @@ Whenever you add, rename, or edit any MCP tool (`#[tool]`, `rmcp::model::Tool`, 
 ## Developing Inside This Repository
 
 - Keep `crates/mcp-vol` free of network, LLM, or async runtime dependencies by default (`serde`, `serde_json`, `thiserror` only) and keep `#![deny(missing_docs)]` clean.
-- Keep `crates/mcp-vol-cli` free of heavy network/TLS/async crates (`clap` + `mcp-vol` + `serde`/`serde_json` only; `--http` uses pure `std::net::TcpStream`).
+- Keep the default `crates/mcp-vol-cli` build free of heavy network/TLS/async crates (`clap` + `mcp-vol` + `serde`/`serde_json` only; `--http` uses pure `std::net::TcpStream`). TLS lives only behind the opt-in `https` feature (`rustls` + `webpki-roots`, no async runtime); never add it to `default`.
 - Preserve deterministic sorting on `findings`, `collisions`, `tool_scores`, and `RankedTool` outputs, and keep `ToolSpec::fingerprint()` / `estimated_total_tokens()` strictly wire-MCP-only.
 - Every new rule MUST have: a stable `VOL###` code, a `Dimension`, a concrete `fix_hint`, and positive + negative integration tests in `crates/mcp-vol/tests/integration_rules.rs`.
 - Always run before committing:

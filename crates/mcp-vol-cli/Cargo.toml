@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/mcp-vol"
 keywords.workspace = true
 categories = ["command-line-utilities", "development-tools"]
 readme = "../../README.md"
@@ -16,11 +18,19 @@ name = "mcp-vol"
 path = "src/main.rs"
 doc = false
 
+[features]
+default = []
+# Opt-in TLS for `--http https://...` (pure-Rust rustls + bundled Mozilla roots, no OpenSSL).
+# The default build stays free of network/TLS crates.
+https = ["dep:rustls", "dep:webpki-roots"]
+
 [dependencies]
 mcp-vol = { workspace = true, features = ["sarif"] }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/mcp-vol-v{ version }-{ target }.{ archive-format }"
