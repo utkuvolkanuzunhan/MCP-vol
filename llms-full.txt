@@ -4,7 +4,7 @@
 >
 > Repository: https://github.com/utkuvolkanuzunhan/MCP-vol
 > Crates: `mcp-vol` (library, `#![deny(missing_docs)]`, 3 default deps: `serde`, `serde_json`, `thiserror`) and `mcp-vol-cli` (binary: `mcp-vol`)
-> License: `MIT OR Apache-2.0` | Rust MSRV: `1.82` | `rmcp` compatibility: `3.12` (`default-features = false`)
+> License: `MIT OR Apache-2.0` | Rust MSRV: `1.82` (library), `1.85` (CLI), `1.88` (library with the `rmcp` feature) | `rmcp` compatibility: `3.12` (`default-features = false`)
 
 ---
 
@@ -189,6 +189,7 @@ Install: `cargo binstall mcp-vol-cli` (prebuilt binary) or `cargo install mcp-vo
 - `mcp-vol compose [--server name=path|stdio:cmd|http://url]... [--mcp-config path] [--timeout-secs 15] [--config path] [--format json|text|markdown] [--compact] [--fail-on-duplicates]`
 - `mcp-vol fix [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--min-confidence high|medium] [--write] [--compact]` (`--write` updates only the changed tool fields in place and keeps envelopes, `_meta`, and unknown keys)
 - `mcp-vol patch [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--compact]`
+  - Patch `path`s and finding `json_pointer`s address tools by name (`/tools/<name>/...`), not by array index; map the name to its index before applying them with a generic RFC 6902 library.
 - `mcp-vol plan [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--format markdown|json]`
 - `mcp-vol gen-eval [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--adversarial] [--compact]`
 - `mcp-vol eval [--tools FILE | --stdio "<cmd>" | --http "http://..."] --suite SUITE.json [--ranker bm25|tfidf|hybrid] [--top-k 3] [--min-top1 0.9] [--min-recall 1.0] [--format json|text|markdown]`
