@@ -1,4 +1,7 @@
-# `mcp-vol` — Deterministic MCP Tool Volatility & Selection Auditor
+# mcp-vol
+
+**Clippy / Ruff for MCP tools.** A zero-LLM, deterministic linter and CI gate for Model Context Protocol tool definitions.
+It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with **$0 API cost** and the same result on every run.
 
 [![CI](https://github.com/utkuvolkanuzunhan/MCP-vol/actions/workflows/ci.yml/badge.svg)](https://github.com/utkuvolkanuzunhan/MCP-vol/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/mcp-vol.svg)](https://crates.io/crates/mcp-vol)
@@ -7,7 +10,16 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](https://www.rust-lang.org)
 
-**Zero-LLM, sub-millisecond MCP tool linter (24 rules `VOL001`–`VOL024`), zero-build static Rust/TypeScript/Python source scanner with SARIF `file:line:column` annotations, multi-server stack composer, mechanical RFC 6902 auto-fixer, prompt-cache drift detector, and pre-indexed 39.6 µs/query BM25 / hybrid tool-selection eval harness — engineered from the ground up for AI coding agents and Rust (`rmcp`) CI gates.**
+- **Catches what makes agents pick the wrong tool:** 24 rules (`VOL001`–`VOL024`) for vague purpose, missing parameter docs, contradictory annotations, broken schemas, hidden Unicode, and token bloat.
+- **Works on any MCP server:** JSON catalogs, live `stdio` / Streamable HTTP servers, or a zero-build source scan of Rust (`rmcp`), TypeScript and Python.
+- **Fits CI:** SARIF 2.1.0 with `file:line:column`, a drop-in GitHub Action, and RFC 6902 auto-fixes for mechanical defects.
+- **Tiny core:** 3 dependencies (`serde`, `serde_json`, `thiserror`). No LLM SDK, no async runtime, no HTTP client.
+
+```bash
+cargo binstall mcp-vol-cli                      # or: cargo install mcp-vol-cli
+mcp-vol check tools.json --format text          # audit a tool catalog
+mcp-vol scan ./src --format sarif > mcp-vol.sarif   # scan source, no build needed
+```
 
 ```text
 $ mcp-vol check examples/sample_tools.json --format text
@@ -16,17 +28,12 @@ findings: 3 error, 7 warn, 0 info | collisions: 0 | shadowing risks: 0
 
 [ERROR] VOL006 (annotation-contradiction) delete_index
   Tool 'delete_index' implies mutation ('delete'), but annotations.readOnlyHint is true.
-  fix: Set annotations.read_only_hint = Some(false) on 'delete_index' (and destructive_hint appropriately)...
 [ERROR] VOL009 (undocumented-schema-parameter) find_docs
   Tool 'find_docs' has 1 parameter(s) missing JSON Schema `description`: query.
-  fix: Add a non-empty `description` in inputSchema for: query.
-[WARN] VOL005 (missing-sibling-disambiguation) find_docs <-> search
-  Overlapping siblings 'find_docs' and 'search' (similarity=0.61) do not cross-reference each other.
-
-$ mcp-vol compose --server github=benchmarks/catalogs/github.json --server gitlab=benchmarks/catalogs/gitlab.json --format text
-mcp-vol compose: 2 servers | 35 tools | score 3.13/5.00 (Tier C) | ~4146 tokens (~$2.49/200t uncached, ~$0.26 cached)
-cross-server collisions: 8 exact duplicate(s), 3 semantic overlap(s) | if namespaced: score 3.46/5.00 (0 exact duplicates)
 ```
+
+More: [Quick Start](#quick-start) · [GitHub Action](#2-drop-in-github-action-actionyml--zero-rust-required) · [Benchmark](#real-world-benchmark-16-official-mcp-reference-servers-115-tools) · [Rules](#built-in-rules-vol001vol024) · [docs.rs](https://docs.rs/mcp-vol)
+
 
 ---
 
