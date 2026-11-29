@@ -599,7 +599,9 @@ pub struct Finding {
     /// Related sibling tool name for pairwise rules (`VOL005`, `VOL014`, `VOL015`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub related_tool: Option<String>,
-    /// RFC 6901 JSON Pointer locating the offending field within the tool catalog.
+    /// Name-keyed locator of the offending field (`/tools/<tool name>/...`). It reads like an
+    /// RFC 6901 pointer but addresses the tool by name, not by array index; use
+    /// [`crate::suggest_patches`] for index-based RFC 6902 operations.
     pub json_pointer: String,
     /// Concise factual description of the defect.
     pub message: String,

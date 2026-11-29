@@ -5,6 +5,13 @@ use serde_json::{Map, Value};
 /// Maximum recursion depth when walking nested JSON Schema structures.
 const MAX_SCHEMA_DEPTH: usize = 6;
 
+/// Upper bound on schema nodes visited per walk. Local `$ref`s are re-expanded at every use
+/// site (so each parameter path is reported), which lets a tiny adversarial schema whose
+/// definitions reference each other twice (`allOf: [{$ref: B}, {$ref: B}]`) expand
+/// exponentially. The budget keeps every walk linear in practice and is far above any real
+/// tool schema.
+const MAX_SCHEMA_NODE_VISITS: usize = 10_000;
+
 /// A single flattened parameter discovered by walking an MCP tool's `inputSchema` recursively.
 #[derive(Debug, Clone)]
 pub(crate) struct SchemaParam<'a> {
@@ -24,8 +31,11 @@ pub(crate) struct SchemaParam<'a> {
 /// `#/definitions/...` `$ref`s safely with cycle protection) and returns all parameters.
 pub(crate) fn collect_schema_params<'a>(root: &'a Map<String, Value>) -> Vec<SchemaParam<'a>> {
     let mut out = Vec::new();
-    let mut visited_refs = BTreeSet::new();
-    walk_object(root, root, "", "", 0, &mut visited_refs, &mut out);
+    let mut state = WalkState {
+        visited_refs: BTreeSet::new(),
+        visits_remaining: MAX_SCHEMA_NODE_VISITS,
+    };
+    walk_object(root, root, "", "", 0, &mut state, &mut out);
     out
 }
 
@@ -84,34 +94,35 @@ pub(crate) fn is_empty_output_schema(output_schema: &Map<String, Value>) -> bool
     !has_props && !has_combinator && !has_typed_additional
 }
 
+/// Mutable bookkeeping shared across one [`collect_schema_params`] walk.
+struct WalkState {
+    /// `$ref`s on the current recursion path (cycle protection).
+    visited_refs: BTreeSet<String>,
+    /// Nodes still allowed before the walk stops (see `MAX_SCHEMA_NODE_VISITS`).
+    visits_remaining: usize,
+}
+
 fn walk_object<'a>(
     root: &'a Map<String, Value>,
     node: &'a Map<String, Value>,
     path_prefix: &str,
     ptr_prefix: &str,
     depth: usize,
-    visited_refs: &mut BTreeSet<String>,
+    state: &mut WalkState,
     out: &mut Vec<SchemaParam<'a>>,
 ) {
-    if depth > MAX_SCHEMA_DEPTH {
+    if depth > MAX_SCHEMA_DEPTH || state.visits_remaining == 0 {
         return;
     }
+    state.visits_remaining -= 1;
 
     // Resolve local `$ref` if present, preventing infinite recursion on cyclic graphs.
     if let Some(ref_str) = node.get("$ref").and_then(Value::as_str) {
-        if visited_refs.insert(ref_str.to_string()) {
+        if state.visited_refs.insert(ref_str.to_string()) {
             if let Some(target) = resolve_local_ref(root, ref_str) {
-                walk_object(
-                    root,
-                    target,
-                    path_prefix,
-                    ptr_prefix,
-                    depth,
-                    visited_refs,
-                    out,
-                );
+                walk_object(root, target, path_prefix, ptr_prefix, depth, state, out);
             }
-            visited_refs.remove(ref_str);
+            state.visited_refs.remove(ref_str);
         }
         return;
     }
@@ -122,15 +133,7 @@ fn walk_object<'a>(
             for (idx, branch) in branches.iter().enumerate() {
                 if let Some(obj) = branch.as_object() {
                     let branch_ptr = format!("{ptr_prefix}/{combinator}/{idx}");
-                    walk_object(
-                        root,
-                        obj,
-                        path_prefix,
-                        &branch_ptr,
-                        depth,
-                        visited_refs,
-                        out,
-                    );
+                    walk_object(root, obj, path_prefix, &branch_ptr, depth, state, out);
                 }
             }
         }
@@ -153,7 +156,7 @@ fn walk_object<'a>(
 
         // Resolve direct `$ref` on the property itself while preserving sibling `description` if present.
         let (resolved_obj, ref_key) = match raw_obj.get("$ref").and_then(Value::as_str) {
-            Some(ref_str) if !visited_refs.contains(ref_str) => {
+            Some(ref_str) if !state.visited_refs.contains(ref_str) => {
                 match resolve_local_ref(root, ref_str) {
                     Some(target) => (target, Some(ref_str.to_string())),
                     None => (raw_obj, None),
@@ -185,7 +188,7 @@ fn walk_object<'a>(
 
         // Recurse into nested objects and array item objects.
         if let Some(rk) = &ref_key {
-            visited_refs.insert(rk.clone());
+            state.visited_refs.insert(rk.clone());
         }
 
         if resolved_obj.contains_key("properties")
@@ -193,15 +196,7 @@ fn walk_object<'a>(
             || resolved_obj.contains_key("oneOf")
             || resolved_obj.contains_key("anyOf")
         {
-            walk_object(
-                root,
-                resolved_obj,
-                &path,
-                &ptr,
-                depth + 1,
-                visited_refs,
-                out,
-            );
+            walk_object(root, resolved_obj, &path, &ptr, depth + 1, state, out);
         }
 
         if let Some(items_obj) = resolved_obj.get("items").and_then(Value::as_object) {
@@ -213,13 +208,13 @@ fn walk_object<'a>(
                 &item_path,
                 &item_ptr,
                 depth + 1,
-                visited_refs,
+                state,
                 out,
             );
         }
 
         if let Some(rk) = ref_key {
-            visited_refs.remove(&rk);
+            state.visited_refs.remove(&rk);
         }
     }
 }
@@ -262,12 +257,20 @@ pub(crate) struct SchemaIntegrityReport {
     pub(crate) invalid_constraints: Vec<(String, String)>,
     /// Maximum nested object/array depth encountered (cycle-safe).
     pub(crate) max_nesting_depth: usize,
+    /// True when the walk stopped early because the schema expanded past
+    /// `MAX_SCHEMA_NODE_VISITS` nodes (pathologically complex `$ref` graph).
+    pub(crate) visit_budget_exhausted: bool,
+    /// Nodes still allowed in this walk; private bookkeeping for the budget.
+    visits_remaining: usize,
 }
 
 /// Inspects an `inputSchema` for structural compatibility, broken `$ref`s, dangling `required`
 /// entries, unsatisfiable constraints, and excessive nesting depth without panicking on cycles.
 pub(crate) fn inspect_schema_integrity(root: &Map<String, Value>) -> SchemaIntegrityReport {
-    let mut report = SchemaIntegrityReport::default();
+    let mut report = SchemaIntegrityReport {
+        visits_remaining: MAX_SCHEMA_NODE_VISITS,
+        ..SchemaIntegrityReport::default()
+    };
 
     // Check root type compatibility with MCP & OpenAI/Anthropic/Gemini function-calling compilers.
     match root.get("type") {
@@ -312,6 +315,11 @@ fn inspect_node(
     if depth > MAX_SCHEMA_DEPTH + 4 {
         return;
     }
+    if report.visits_remaining == 0 {
+        report.visit_budget_exhausted = true;
+        return;
+    }
+    report.visits_remaining -= 1;
 
     if let Some(ref_str) = node.get("$ref").and_then(Value::as_str) {
         if !ref_str.starts_with('#') {

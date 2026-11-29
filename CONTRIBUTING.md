@@ -15,7 +15,7 @@ Please open an issue before starting a large change (a new rule, a new scanner l
 
 ## Development setup
 
-You need a stable Rust toolchain (MSRV is 1.82).
+You need a stable Rust toolchain (MSRV: library 1.82, CLI 1.85, `rmcp` feature 1.88).
 
 ```bash
 git clone https://github.com/utkuvolkanuzunhan/MCP-vol

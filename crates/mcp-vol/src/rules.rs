@@ -744,7 +744,7 @@ fn check_vol006(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
                     "read_only_hint": true,
                 }),
                 fix_hint: format!(
-                    "Set annotations.read_only_hint = Some(false) on '{}' (and destructive_hint appropriately), or fix the misleading verb if it is truly read-only.",
+                    "Set annotations.readOnlyHint to false on '{}' (and destructiveHint appropriately), or fix the misleading verb if it is truly read-only.",
                     tool.name
                 ),
                 source_location: None,
@@ -783,7 +783,7 @@ fn check_vol006(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
                     "destructive_hint": false,
                 }),
                 fix_hint: format!(
-                    "Set annotations.destructive_hint = Some(true) on '{}' and explain what data is deleted or overwritten.",
+                    "Set annotations.destructiveHint to true on '{}' and explain what data is deleted or overwritten.",
                     tool.name
                 ),
                 source_location: None,
@@ -817,7 +817,7 @@ fn check_vol006(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
             ),
             evidence: json!({ "destructive_hint": true }),
             fix_hint: format!(
-                "Set annotations.read_only_hint = Some(true) and annotations.destructive_hint = Some(false) on '{}'.",
+                "Set annotations.readOnlyHint to true and annotations.destructiveHint to false on '{}'.",
                 tool.name
             ),
             source_location: None,
@@ -1725,10 +1725,12 @@ fn check_vol020_vol021_vol023(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &
         });
     }
 
-    // VOL023: excessive parameter count (>12) or nesting depth (>4).
+    // VOL023: excessive parameter count (>12), nesting depth (>4), or a `$ref` graph so
+    // entangled that expanding it exhausts the schema walker's node budget.
     if !disabled.contains("VOL023") {
         let param_count = collect_schema_params(&tool.input_schema).len();
-        if param_count > 12 || integrity.max_nesting_depth > 4 {
+        let exhausted = integrity.visit_budget_exhausted;
+        if param_count > 12 || integrity.max_nesting_depth > 4 || exhausted {
             out.push(Finding {
                 code: "VOL023".into(),
                 slug: "excessive-schema-complexity".into(),
@@ -1738,12 +1740,20 @@ fn check_vol020_vol021_vol023(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &
                 related_tool: None,
                 json_pointer: format!("/tools/{}/inputSchema", escape_pointer(&tool.name)),
                 message: format!(
-                    "Tool '{}' has excessive input schema complexity ({} parameters, nesting depth {}; recommended <=12 params and depth <=4).",
-                    tool.name, param_count, integrity.max_nesting_depth
+                    "Tool '{}' has excessive input schema complexity ({} parameters, nesting depth {}{}; recommended <=12 params and depth <=4).",
+                    tool.name,
+                    param_count,
+                    integrity.max_nesting_depth,
+                    if exhausted {
+                        ", `$ref` expansion exceeds the analysis budget"
+                    } else {
+                        ""
+                    }
                 ),
                 evidence: json!({
                     "parameter_count": param_count,
                     "max_nesting_depth": integrity.max_nesting_depth,
+                    "ref_expansion_budget_exhausted": exhausted,
                     "max_recommended_params": 12,
                     "max_recommended_depth": 4,
                 }),

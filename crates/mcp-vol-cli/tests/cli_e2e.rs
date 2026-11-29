@@ -376,6 +376,28 @@ fn stdio_client_enforces_timeout_on_unresponsive_server() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn stdio_client_keeps_draining_stderr_of_chatty_servers() {
+    // ~120 KB of log lines before the server starts. If mcp-vol stopped reading stderr after
+    // its 4 KiB diagnostic buffer, the shell would die of SIGPIPE and the audit would fail.
+    let cmd_str = format!(
+        "sh -c 'i=0; while [ $i -lt 3000 ]; do echo \"log line $i with some padding text\" >&2; i=$((i+1)); done; exec {} mcp'",
+        bin()
+    );
+    let output = Command::new(bin())
+        .args(["check", "--stdio", &cmd_str, "--fail-on", "info"])
+        .output()
+        .expect("run mcp-vol check --stdio");
+    assert!(
+        output.status.success(),
+        "chatty server audit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(report["summary"]["tool_count"], 7);
+}
+
 #[test]
 fn cli_fix_and_gen_eval_end_to_end() {
     let tmp = std::env::temp_dir().join("mcp_vol_fix_gen_eval_e2e");
@@ -977,4 +999,168 @@ fn cli_https_runs_a_real_tls_handshake() {
         stderr.contains("TLS"),
         "expected a TLS error, got: {stderr}"
     );
+}
+
+#[test]
+fn mcp_server_rejects_batches_and_unknown_tools_with_protocol_errors() {
+    let mut child = Command::new(bin())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp-vol mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, r#"[{{"jsonrpc":"2.0","id":1,"method":"ping"}}]"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"initialize","params":{{"protocolVersion":"1999-01-01"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"no_such_tool","arguments":{{}}}}}}"#
+        )
+        .unwrap();
+    }
+    drop(child.stdin.take());
+    let lines: Vec<Value> = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+        .collect();
+    let _ = child.wait();
+
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[0]["error"]["code"], -32600);
+    assert_eq!(lines[1]["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(lines[2]["error"]["code"], -32602);
+}
+
+#[test]
+fn fix_write_preserves_document_shape_and_unknown_fields() {
+    let dir = std::env::temp_dir().join(format!("mcp-vol-fix-write-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tools.json");
+    fs::write(
+        &path,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"delete_index","description":"Deletes the index.","_meta":{"owner":"search"},"x-vendor":"keep","annotations":{"readOnlyHint":true}}]}}"#,
+    )
+    .unwrap();
+
+    let output = Command::new(bin())
+        .args(["fix", path.to_str().unwrap(), "--write", "--compact"])
+        .output()
+        .expect("run mcp-vol fix --write");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let written: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written["jsonrpc"], "2.0");
+    let tool = &written["result"]["tools"][0];
+    assert_eq!(tool["_meta"]["owner"], "search");
+    assert_eq!(tool["x-vendor"], "keep");
+    assert_eq!(tool["annotations"]["readOnlyHint"], false);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_fails_when_no_tools_are_found_unless_allowed() {
+    let dir = std::env::temp_dir().join(format!("mcp-vol-empty-scan-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("util.ts"),
+        "export const add = (a: number, b: number) => a + b;\n",
+    )
+    .unwrap();
+
+    let output = Command::new(bin())
+        .args(["scan", dir.to_str().unwrap()])
+        .output()
+        .expect("run mcp-vol scan");
+    assert_eq!(output.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&output.stderr).expect("JSON error envelope");
+    assert_eq!(err["error"]["code"], "NO_TOOLS_FOUND");
+
+    let allowed = Command::new(bin())
+        .args(["scan", dir.to_str().unwrap(), "--allow-empty"])
+        .output()
+        .expect("run mcp-vol scan --allow-empty");
+    assert!(allowed.status.success());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn badge_renders_markdown_json_and_svg_for_the_self_audit() {
+    let cmd_str = format!("{} mcp", bin());
+    let run = |format: &str| {
+        let output = Command::new(bin())
+            .args(["badge", "--stdio", &cmd_str, "--format", format])
+            .output()
+            .expect("run mcp-vol badge");
+        assert!(
+            output.status.success(),
+            "badge --format {format} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+
+    assert_eq!(
+        run("markdown"),
+        "[![mcp-vol: 5.00/5 (A)](https://img.shields.io/badge/mcp--vol-5.00%2F5%20%28A%29-brightgreen)](https://github.com/utkuvolkanuzunhan/MCP-vol)"
+    );
+    let endpoint: Value = serde_json::from_str(&run("json")).expect("endpoint JSON");
+    assert_eq!(
+        endpoint,
+        json!({"schemaVersion": 1, "label": "mcp-vol", "message": "5.00/5 (A)", "color": "brightgreen"})
+    );
+    let svg = run("svg");
+    assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
+}
+
+#[test]
+fn badge_reuses_an_existing_report_and_rejects_two_sources() {
+    let dir = std::env::temp_dir().join(format!("mcp-vol-badge-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let report = dir.join("report.json");
+    fs::write(
+        &report,
+        r#"{"summary":{"overall_score":3.6,"tier":"B"},"findings":[]}"#,
+    )
+    .unwrap();
+
+    let output = Command::new(bin())
+        .args([
+            "badge",
+            "--report",
+            report.to_str().unwrap(),
+            "--link",
+            "https://example.com/ci",
+        ])
+        .output()
+        .expect("run mcp-vol badge --report");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "[![mcp-vol: 3.60/5 (B)](https://img.shields.io/badge/mcp--vol-3.60%2F5%20%28B%29-green)](https://example.com/ci)"
+    );
+
+    let output = Command::new(bin())
+        .args(["badge", "--report", report.to_str().unwrap(), "--scan", "."])
+        .output()
+        .expect("run mcp-vol badge with two sources");
+    assert_eq!(output.status.code(), Some(2));
+
+    fs::write(&report, r#"{"tools":[]}"#).unwrap();
+    let output = Command::new(bin())
+        .args(["badge", "--report", report.to_str().unwrap()])
+        .output()
+        .expect("run mcp-vol badge on a non-report");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("INVALID_REPORT"));
+
+    fs::remove_dir_all(&dir).ok();
 }

@@ -16,9 +16,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # glibc build kept for cargo-binstall and action.yml backwards compatibility.
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+          # Static musl builds run on every Linux distro; npm and PyPI ship these.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            musl: true
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
@@ -28,6 +38,11 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
+            # Static CRT: the binary runs without the Visual C++ redistributable.
+            rustflags: "-C target-feature=+crt-static"
+
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
 
     steps:
       - uses: actions/checkout@v4
@@ -36,8 +51,21 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Install musl toolchain
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          # ring (rustls) compiles C code; point cc-rs at the musl compiler.
+          echo "CC_$(echo '${{ matrix.target }}' | tr '-' '_')=musl-gcc" >> "$GITHUB_ENV"
+
+      # `https` adds pure-Rust TLS (rustls) so prebuilt binaries can audit remote servers.
       - name: Build release binary
         run: cargo build --release --bin mcp-vol --features https --target ${{ matrix.target }}
+
+      - name: Smoke test binary
+        if: "!contains(matrix.target, 'windows')"
+        run: ./target/${{ matrix.target }}/release/mcp-vol check --stdio "./target/${{ matrix.target }}/release/mcp-vol mcp" --fail-on info --format text
 
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'
@@ -47,7 +75,7 @@ jobs:
           cp target/${{ matrix.target }}/release/mcp-vol dist/
           cp README.md LICENSE-MIT LICENSE-APACHE dist/
           tar -czf "mcp-vol-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C dist .
-          sha256sum "mcp-vol-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" > "mcp-vol-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz.sha256"
+          shasum -a 256 "mcp-vol-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" > "mcp-vol-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz.sha256"
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
@@ -70,13 +98,104 @@ jobs:
     needs: build-artifacts
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+
+      # One-click Claude Desktop install and Smithery's local-server listing.
+      # Repackages the binaries above (no rebuild); stdlib-only script.
+      # --allow-missing: one failed platform build must not block the whole Release.
+      - name: Build MCP Bundle (.mcpb)
+        run: python3 packaging/build_mcpb.py --version "${GITHUB_REF_NAME#v}" --artifacts artifacts --out artifacts/mcp-vol.mcpb --allow-missing
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: artifacts/*
+
+  # `npx mcp-vol`: five platform packages (mcp-vol-<os>-<cpu>) plus the `mcp-vol`
+  # launcher. Skipped until the NPM_TOKEN repository secret exists.
+  publish-npm:
+    needs: build-artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        if: env.NPM_TOKEN != ''
+
+      - uses: actions/download-artifact@v4
+        if: env.NPM_TOKEN != ''
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - uses: actions/setup-node@v4
+        if: env.NPM_TOKEN != ''
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Build npm packages
+        if: env.NPM_TOKEN != ''
+        run: |
+          python3 packaging/build_packages.py check --tag-version "${GITHUB_REF_NAME#v}"
+          python3 packaging/build_packages.py npm --version "${GITHUB_REF_NAME#v}" --artifacts artifacts --out dist/npm
+
+      - name: Publish (platform packages first, launcher last; already-published versions are skipped)
+        if: env.NPM_TOKEN != ''
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          DIST_TAG=latest
+          case "$VERSION" in *-*) DIST_TAG=next ;; esac
+          for dir in dist/npm/mcp-vol-* dist/npm/mcp-vol; do
+            name="$(node -p "require('./$dir/package.json').name")"
+            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+              echo "skip: $name@$VERSION already published"
+              continue
+            fi
+            npm publish "$dir" --access public --provenance --tag "$DIST_TAG"
+          done
+
+      - name: npm publishing not configured
+        if: env.NPM_TOKEN == ''
+        run: echo "::notice::NPM_TOKEN secret not set; skipping npm publish."
+
+  # `uvx mcp-vol` / `pipx run mcp-vol`: one binary wheel per platform via PyPI
+  # trusted publishing (no token). Enabled by the PUBLISH_PYPI repository variable.
+  publish-pypi:
+    needs: build-artifacts
+    if: vars.PUBLISH_PYPI == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/mcp-vol/
+    permissions:
+      contents: read
+      id-token: write # PyPI trusted publishing
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Build wheels
+        run: |
+          python3 packaging/build_packages.py check --tag-version "${GITHUB_REF_NAME#v}"
+          python3 packaging/build_packages.py pypi --version "${GITHUB_REF_NAME#v}" --artifacts artifacts --out dist/pypi
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/pypi
+          skip-existing: true

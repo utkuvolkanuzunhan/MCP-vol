@@ -1,7 +1,9 @@
+mod badge;
 mod http_client;
 mod mcp_server;
 mod pagination;
 mod stdio_client;
+mod write_back;
 
 use std::fs;
 use std::io::{self, Read};
@@ -127,6 +129,11 @@ enum Commands {
         /// Minimum finding severity that triggers exit code 1.
         #[arg(long, value_enum)]
         fail_on: Option<FailOnArg>,
+
+        /// Pass even when no MCP tools are found (by default an empty scan exits 2, because a
+        /// wrong path or an unsupported registration pattern would otherwise pass CI silently).
+        #[arg(long)]
+        allow_empty: bool,
     },
 
     /// Audit a composed multi-server agent stack for per-server token share, cross-server duplicates, and deferral candidates.
@@ -431,8 +438,57 @@ enum Commands {
         format: RulesFormat,
     },
 
+    /// Print a README badge for the audit score (shields.io Markdown, shields endpoint JSON, or a self-contained SVG).
+    Badge {
+        /// Path to a JSON tools catalog (`-` for stdin). Omit when using `--stdio`, `--http`, `--scan`, or `--report`.
+        file: Option<PathBuf>,
+
+        /// Spawn a live MCP server command over stdio and audit its `tools/list` output.
+        #[arg(long)]
+        stdio: Option<String>,
+
+        /// Audit a Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`; `https://` with the `https` feature).
+        #[arg(long)]
+        http: Option<String>,
+
+        /// Statically scan a source file or directory instead of reading a catalog.
+        #[arg(long)]
+        scan: Option<PathBuf>,
+
+        /// Reuse an existing `mcp-vol check --format json` (or `scan`) report instead of auditing again.
+        #[arg(long)]
+        report: Option<PathBuf>,
+
+        /// Wall-clock timeout in seconds for `--stdio` or `--http` inspection.
+        #[arg(long, default_value_t = stdio_client::DEFAULT_STDIO_TIMEOUT_SECS)]
+        timeout_secs: u64,
+
+        /// Optional JSON config file path (auto-loads `.mcp-vol.json` in CWD if present).
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// `markdown` (shields.io image link for a README), `json` (shields endpoint document), or `svg` (no external service).
+        #[arg(long, value_enum, default_value_t = BadgeFormat::Markdown)]
+        format: BadgeFormat,
+
+        /// Left-hand badge text.
+        #[arg(long, default_value = "mcp-vol")]
+        label: String,
+
+        /// Link target of the Markdown badge (e.g. your own CI run or report).
+        #[arg(long, default_value = badge::DEFAULT_LINK)]
+        link: String,
+    },
+
     /// Run `mcp-vol` as a stdio MCP server exposing 7 self-audited tools for AI coding agents.
     Mcp,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BadgeFormat {
+    Markdown,
+    Json,
+    Svg,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -588,6 +644,10 @@ fn main() -> ExitCode {
             }
             | Commands::Init { .. }
             | Commands::Schema { .. }
+            | Commands::Badge {
+                format: BadgeFormat::Json,
+                ..
+            }
     );
 
     match run(cli) {
@@ -689,6 +749,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             compact,
             max_findings,
             fail_on,
+            allow_empty,
         } => {
             let scan_report = scan_path(&path).map_err(|e| {
                 CliErr::new(
@@ -716,6 +777,17 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             }
 
             let catalog = scan_report.to_catalog();
+            if catalog.is_empty() && !allow_empty {
+                return Err(CliErr::new(
+                    "NO_TOOLS_FOUND",
+                    format!(
+                        "no MCP tool definitions found in '{}' ({} source file(s) scanned)",
+                        path.display(),
+                        scan_report.files_scanned
+                    ),
+                    "Point `scan` at the directory that registers your tools, audit the live server with `mcp-vol check --stdio \"<cmd>\"`, or pass `--allow-empty` if an empty result is expected.",
+                ));
+            }
             let mut cfg = load_config(config.as_deref())?;
             if let Some(f) = fail_on {
                 cfg.fail_on = f.into();
@@ -913,13 +985,23 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
 
             if write {
                 let path = file.as_ref().expect("validated above");
-                let serialized = fixed_catalog.to_mcp_json().map_err(|e| {
+                let original = fs::read_to_string(path).map_err(|e| {
                     CliErr::new(
-                        "SERIALIZE_ERROR",
-                        e.to_string(),
-                        "Fixed catalog serialization failed.",
+                        "IO_ERROR",
+                        format!("failed to re-read '{}': {e}", path.display()),
+                        "Verify the catalog file was not moved or deleted while fixing.",
                     )
                 })?;
+                // Write back into the original document so envelopes, `_meta`, and vendor
+                // fields survive; only the fields a patch changed are replaced.
+                let serialized = write_back::merge_fixed_tools(&original, &catalog, &fixed_catalog)
+                    .map_err(|e| {
+                        CliErr::new(
+                            "SERIALIZE_ERROR",
+                            e,
+                            "Fixed catalog serialization failed; the file was not modified.",
+                        )
+                    })?;
                 fs::write(path, serialized).map_err(|e| {
                     CliErr::new(
                         "IO_ERROR",
@@ -1300,6 +1382,36 @@ fn mcp_tools_are_agent_ready() {
             Ok(ExitCode::SUCCESS)
         }
 
+        Commands::Badge {
+            file,
+            stdio,
+            http,
+            scan,
+            report,
+            timeout_secs,
+            config,
+            format,
+            label,
+            link,
+        } => {
+            let data = badge_data(BadgeSource {
+                file: file.as_ref(),
+                stdio: stdio.as_deref(),
+                http: http.as_deref(),
+                scan: scan.as_deref(),
+                report: report.as_deref(),
+                timeout: Duration::from_secs(timeout_secs.max(1)),
+                config: config.as_deref(),
+            })?;
+            let rendered = match format {
+                BadgeFormat::Markdown => badge::markdown(&label, &link, &data),
+                BadgeFormat::Json => badge::endpoint_json(&label, &data),
+                BadgeFormat::Svg => badge::svg(&label, &data),
+            };
+            println!("{rendered}");
+            Ok(ExitCode::SUCCESS)
+        }
+
         Commands::Mcp => {
             mcp_server::run_mcp_server().map_err(|e| {
                 CliErr::new(
@@ -1311,6 +1423,85 @@ fn mcp_tools_are_agent_ready() {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+struct BadgeSource<'a> {
+    file: Option<&'a PathBuf>,
+    stdio: Option<&'a str>,
+    http: Option<&'a str>,
+    scan: Option<&'a Path>,
+    report: Option<&'a Path>,
+    timeout: Duration,
+    config: Option<&'a Path>,
+}
+
+fn badge_data(src: BadgeSource<'_>) -> Result<badge::BadgeData, CliErr> {
+    let catalog_sources = usize::from(src.file.is_some())
+        + usize::from(src.stdio.is_some())
+        + usize::from(src.http.is_some());
+    let extra = usize::from(src.scan.is_some()) + usize::from(src.report.is_some());
+    if extra > 1 || (extra == 1 && catalog_sources > 0) {
+        return Err(CliErr::new(
+            "INVALID_ARGS",
+            "provide only one badge source: a catalog (file, `--stdio`, `--http`), `--scan`, or `--report`",
+            "Remove extra source arguments so exactly one source is specified.",
+        ));
+    }
+
+    if let Some(path) = src.report {
+        return badge_data_from_report(path);
+    }
+
+    let catalog = match src.scan {
+        Some(path) => scan_path(path)
+            .map_err(|e| {
+                CliErr::new(
+                    "SCAN_IO_ERROR",
+                    format!("failed to scan '{}': {e}", path.display()),
+                    "Verify the target file or directory path exists and is readable.",
+                )
+            })?
+            .to_catalog(),
+        None => load_catalog(src.file, src.stdio, src.http, src.timeout)?,
+    };
+    let summary = Auditor::new(load_config(src.config)?)
+        .audit(&catalog)
+        .summary;
+    Ok(badge::BadgeData {
+        score: summary.overall_score,
+        tier: summary.tier,
+    })
+}
+
+fn badge_data_from_report(path: &Path) -> Result<badge::BadgeData, CliErr> {
+    let invalid = |detail: String| {
+        CliErr::new(
+            "INVALID_REPORT",
+            format!("'{}' is not an mcp-vol audit report: {detail}", path.display()),
+            "Create one with `mcp-vol check <source> --format json > report.json` (or `mcp-vol scan`).",
+        )
+    };
+    let raw = fs::read_to_string(path).map_err(|e| {
+        CliErr::new(
+            "IO_ERROR",
+            format!("failed to read '{}': {e}", path.display()),
+            "Pass an existing `mcp-vol check --format json` report path.",
+        )
+    })?;
+    let value: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| invalid(e.to_string()))?;
+    let summary = &value["summary"];
+    let score = summary["overall_score"]
+        .as_f64()
+        .ok_or_else(|| invalid("missing `summary.overall_score`".into()))?;
+    let tier = summary["tier"]
+        .as_str()
+        .and_then(badge::parse_tier)
+        .ok_or_else(|| invalid("missing or unknown `summary.tier`".into()))?;
+    Ok(badge::BadgeData {
+        score: score as f32,
+        tier,
+    })
 }
 
 fn render_audit_and_exit(

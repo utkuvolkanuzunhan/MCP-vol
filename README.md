@@ -10,7 +10,7 @@ It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with
 [![docs.rs](https://docs.rs/mcp-vol/badge.svg)](https://docs.rs/mcp-vol)
 [![Self-Audit](https://img.shields.io/badge/self--audit-5.00%2F5.00%20Tier%20A-brightgreen.svg)](benchmarks/REPORT.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](#architecture--minimal-dependencies)
 
 <p align="center">
   <img src="docs/demo/demo.gif" alt="mcp-vol scanning a Python FastMCP server: the scan fails with VOL002 and VOL009 errors and file:line locations, then a live stdio check of a clean server passes with 5.00/5.00" width="900">
@@ -22,9 +22,10 @@ It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with
 - **Tiny core:** 3 dependencies (`serde`, `serde_json`, `thiserror`). No LLM SDK, no async runtime, no HTTP client.
 
 ```bash
-cargo binstall mcp-vol-cli                      # or: cargo install mcp-vol-cli
-mcp-vol check tools.json --format text          # audit a tool catalog
-mcp-vol scan ./src --format sarif > mcp-vol.sarif   # scan source, no build needed
+npx mcp-vol check tools.json --format text           # Node: no install, no Rust toolchain
+uvx mcp-vol scan ./src --format text                 # Python: or `pipx run mcp-vol ...`
+cargo binstall mcp-vol-cli                           # Rust: or `cargo install mcp-vol-cli`
+mcp-vol scan ./src --format sarif > mcp-vol.sarif    # scan source, no build needed
 ```
 
 ```text
@@ -110,9 +111,19 @@ The [playground](https://utkuvolkanuzunhan.github.io/MCP-vol/) runs the same aud
 
 ### 1. CLI (Works with ANY MCP Server: Rust, TypeScript, Python, Go)
 
+Pick whichever package manager you already have. Every channel ships the same prebuilt native binary
+(Linux x64/arm64 static, macOS x64/arm64, Windows x64; `https://` support included):
+
+| You use | Run without installing | Install permanently |
+|---|---|---|
+| Node.js / npm | `npx mcp-vol <command>` | `npm install -g mcp-vol` |
+| Python (uv / pipx / pip) | `uvx mcp-vol <command>` or `pipx run mcp-vol <command>` | `uv tool install mcp-vol` / `pipx install mcp-vol` / `pip install mcp-vol` |
+| Rust / cargo | — | `cargo binstall mcp-vol-cli` (prebuilt) or `cargo install mcp-vol-cli` |
+| Anything else | — | Download an archive from [GitHub Releases](https://github.com/utkuvolkanuzunhan/MCP-vol/releases) |
+
+npm and PyPI packages are published from `v0.2.0` onwards.
+
 ```bash
-# Instant prebuilt binary via cargo-binstall (or compile via `cargo install mcp-vol-cli`)
-cargo binstall mcp-vol-cli
 
 # Bootstrap `.mcp-vol.json` (and optional `tests/mcp_vol_gate.rs` with `--rmcp`)
 mcp-vol init --rmcp
@@ -146,6 +157,9 @@ mcp-vol diff baseline.json current.json --fail-on-regression --format markdown
 
 # Self-audit mcp-vol's own 7-tool MCP server (scores 5.00/5.00 Tier A)
 mcp-vol check --stdio "mcp-vol mcp" --fail-on info --format text
+
+# Print a README badge for the score (see "Show the Score in Your README" below)
+mcp-vol badge --scan ./src
 ```
 
 Place a `.mcp-vol.json` in your repository root (see [`examples/mcp-vol.json`](examples/mcp-vol.json)) to persist thresholds, disabled rules, and token pricing automatically.
@@ -163,7 +177,7 @@ Downloads the prebuilt release binary in ~1 second (works natively in TypeScript
     sarif-output: mcp-vol.sarif
 ```
 
-**Remote / authenticated servers:** prebuilt release binaries (`cargo binstall`), the GitHub Action and the Docker image include `https://` support. From source it is an opt-in build feature (pure-Rust `rustls`; the default `cargo install` build stays dependency-free):
+**Remote / authenticated servers:** prebuilt binaries (npm, PyPI, GitHub Releases / `cargo binstall`), the GitHub Action and the Docker image include `https://` support. From source it is an opt-in build feature (pure-Rust `rustls`; the default `cargo install` build stays dependency-free):
 
 ```bash
 cargo install mcp-vol-cli --features https
@@ -171,7 +185,7 @@ MCP_TOKEN=... mcp-vol check --http https://mcp.example.com/mcp --bearer-token-en
 # Other schemes: --header "X-Api-Key: ..." (repeatable); private CAs: --ca-cert ca.pem
 ```
 
-**pre-commit:** with `mcp-vol` on `PATH` (`cargo binstall mcp-vol-cli`), add the static scan hook to `.pre-commit-config.yaml`:
+**pre-commit:** with `mcp-vol` on `PATH` (`pipx install mcp-vol`, `npm install -g mcp-vol` or `cargo binstall mcp-vol-cli`), add the static scan hook to `.pre-commit-config.yaml`:
 
 ```yaml
 - repo: https://github.com/utkuvolkanuzunhan/MCP-vol
@@ -223,6 +237,8 @@ fn rmcp_tools_pass_selection_audit() {
 }
 ```
 
+Without a global install, use `"command": "npx", "args": ["-y", "mcp-vol", "mcp"]` or `"command": "uvx", "args": ["mcp-vol", "mcp"]`.
+
 A minimal distroless [`Dockerfile`](Dockerfile) (labeled with `io.modelcontextprotocol.server.name="io.github.utkuvolkanuzunhan/mcp-vol"`) is also included for containerized agent runtimes.
 
 Exposed MCP tools (7 read-only, deterministic, zero-network tools with full `outputSchema`, self-audited at **5.00/5.00 Tier A**):
@@ -233,6 +249,23 @@ Exposed MCP tools (7 read-only, deterministic, zero-network tools with full `out
 - `compose_mcp_catalogs` — Multi-server token/USD share, cross-server duplicates/overlaps, `<server>_` namespace simulation & deferral recommendations
 - `benchmark_tool_routing` — Pre-indexed `bm25`, `tfidf`, or `hybrid` RRF routing accuracy, NDCG@k & confusion pairs
 - `get_vol_rule_catalog` — Static metadata for all 24 rules
+
+### 5. Show the Score in Your README (Optional Badge)
+
+`mcp-vol badge` prints a badge for the same sources as `check`, plus `--scan <path>` or `--report report.json` (an existing `check --format json` report). It only formats text: nothing is sent anywhere.
+
+```bash
+mcp-vol badge --scan ./src
+# [![mcp-vol: 4.78/5 (A)](https://img.shields.io/badge/mcp--vol-4.78%2F5%20%28A%29-brightgreen)](https://github.com/utkuvolkanuzunhan/MCP-vol)
+```
+
+Paste the printed line into your README. Other formats:
+
+- `--format svg > docs/mcp-vol.svg` writes a self-contained SVG, for READMEs that should not load images from shields.io.
+- `--format json > docs/mcp-vol.json` writes a [shields.io endpoint](https://shields.io/badges/endpoint-badge) document, so a CI job can refresh the score and the badge follows `https://img.shields.io/endpoint?url=<raw URL of the file>`.
+- `--label` changes the left-hand text and `--link` the link target (for example your own CI run).
+
+Using the badge in a public project? You can add it to [`USED_BY.md`](USED_BY.md) with a pull request. Entirely optional.
 
 ---
 
@@ -293,6 +326,7 @@ cargo run --release -- ../../benchmarks/catalogs/filesystem.json ../../benchmark
 ## Architecture & Minimal Dependencies
 
 - **`crates/mcp-vol`** (core library, `#![deny(missing_docs)]`): depends **only** on `serde`, `serde_json`, `thiserror`. Zero async runtime, zero HTTP client, zero LLM SDKs. Optional features: `sarif` (default, zero extra deps) and `rmcp` (`rmcp 3.12`, `default-features = false`).
+- **Minimum Rust:** library `1.82`, CLI `1.85` (clap 4.6), library with the `rmcp` feature `1.88` (rmcp 3.12's own minimum).
 - **`crates/mcp-vol-cli`** (`mcp-vol` binary): adds only `clap` plus zero-dependency JSON-RPC 2.0 stdio (`--stdio`) and Streamable HTTP (`--http`, pure `std::net::TcpStream` with `Mcp-Session-Id` & SSE support; TLS only behind the opt-in `https` feature) clients and the 7-tool stdio MCP server (`mcp-vol mcp`).
 - **`crates/mcp-vol-wasm`** (unpublished): a C-ABI wrapper that compiles the core to `wasm32-unknown-unknown` for the [browser playground](https://utkuvolkanuzunhan.github.io/MCP-vol/) (`playground/`, built with `./playground/build.sh`). No `wasm-bindgen`, no extra dependencies beyond the core and `serde_json`.
 

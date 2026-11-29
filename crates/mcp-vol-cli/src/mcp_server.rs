@@ -32,6 +32,20 @@ pub fn run_mcp_server() -> Result<(), String> {
             }
         };
 
+        // JSON-RPC batches were removed from MCP in 2025-06-18; answer with one error instead
+        // of silently dropping every request in the batch.
+        if req.is_array() {
+            write_json(
+                &mut out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "Invalid Request: JSON-RPC batches are not supported by MCP" }
+                }),
+            )?;
+            continue;
+        }
+
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -44,10 +58,9 @@ pub fn run_mcp_server() -> Result<(), String> {
 
         let response = match method {
             "initialize" => {
-                let proto = params
-                    .get("protocolVersion")
-                    .and_then(Value::as_str)
-                    .unwrap_or("2025-06-18");
+                let proto = negotiate_protocol_version(
+                    params.get("protocolVersion").and_then(Value::as_str),
+                );
                 json!({
                     "jsonrpc": "2.0",
                     "id": id_val,
@@ -90,6 +103,25 @@ pub fn run_mcp_server() -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// MCP protocol revisions this server speaks, oldest first. Every revision since 2024-11-05
+/// shares the `initialize` / `tools/list` / `tools/call` shapes used here.
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+
+/// Per the MCP lifecycle spec: echo the client's version when supported, otherwise answer
+/// with the latest version this server supports and let the client decide.
+fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    let latest = SUPPORTED_PROTOCOL_VERSIONS[SUPPORTED_PROTOCOL_VERSIONS.len() - 1];
+    requested
+        .and_then(|v| {
+            SUPPORTED_PROTOCOL_VERSIONS
+                .iter()
+                .find(|s| **s == v)
+                .copied()
+        })
+        .unwrap_or(latest)
 }
 
 /// Returns the seven self-audited MCP tool definitions exposed by `mcp-vol mcp`.
@@ -380,7 +412,14 @@ fn handle_tool_call(id_val: Value, params: &Value) -> Value {
         "detect_tool_collisions" => exec_collisions(&args),
         "benchmark_tool_routing" => exec_benchmark(&args),
         "get_vol_rule_catalog" => exec_rules(&args),
-        _ => Err(format!("unknown tool: {name}")),
+        // Unknown tools are protocol errors (-32602), not tool execution errors.
+        _ => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "error": { "code": -32602, "message": format!("Unknown tool: {name}") }
+            })
+        }
     };
 
     match outcome {
@@ -558,4 +597,17 @@ fn write_json(out: &mut impl Write, payload: &Value) -> Result<(), String> {
     let line = serde_json::to_string(payload).map_err(|e| e.to_string())?;
     writeln!(out, "{line}").map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negotiates_supported_protocol_versions_and_falls_back_to_latest() {
+        assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2024-11-05");
+        assert_eq!(negotiate_protocol_version(Some("1999-01-01")), "2025-11-25");
+        assert_eq!(negotiate_protocol_version(None), "2025-11-25");
+    }
 }

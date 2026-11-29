@@ -4,7 +4,7 @@
 >
 > Repository: https://github.com/utkuvolkanuzunhan/MCP-vol
 > Crates: `mcp-vol` (library, `#![deny(missing_docs)]`, 3 default deps: `serde`, `serde_json`, `thiserror`) and `mcp-vol-cli` (binary: `mcp-vol`)
-> License: `MIT OR Apache-2.0` | Rust MSRV: `1.82` | `rmcp` compatibility: `3.12` (`default-features = false`)
+> License: `MIT OR Apache-2.0` | Rust MSRV: `1.82` (library), `1.85` (CLI), `1.88` (library with the `rmcp` feature) | `rmcp` compatibility: `3.12` (`default-features = false`)
 
 ---
 
@@ -182,15 +182,16 @@ Scoring scale: `1.0–5.0` across 6 dimensions (`purpose_clarity`, `usage_guidel
 
 ## 6. CLI Commands, Flags, Exit Codes & Structured JSON Errors
 
-Install: `cargo binstall mcp-vol-cli` (prebuilt binary) or `cargo install mcp-vol-cli` (source).
+Install: `npx mcp-vol` (npm), `uvx mcp-vol` or `pipx run mcp-vol` (PyPI), `cargo binstall mcp-vol-cli` (prebuilt binary) or `cargo install mcp-vol-cli` (source). npm and PyPI packages start at v0.2.0.
 
 ### All Subcommands
 
 - `mcp-vol check [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--format json|text|markdown|sarif] [--compact] [--max-findings N] [--fail-on error|warn|info|none] [--collision-threshold 0.72] [--max-tool-tokens 250] [--max-catalog-tokens 15000] [--disable VOL013]`
-- `mcp-vol scan <PATH> [--config path] [--format json|text|markdown|sarif] [--emit-catalog] [--compact] [--max-findings N] [--fail-on error|warn|info|none]`
+- `mcp-vol scan <PATH> [--config path] [--format json|text|markdown|sarif] [--emit-catalog] [--compact] [--max-findings N] [--fail-on error|warn|info|none] [--allow-empty]` (exits 2 with `NO_TOOLS_FOUND` when no tools are discovered, unless `--allow-empty`)
 - `mcp-vol compose [--server name=path|stdio:cmd|http://url]... [--mcp-config path] [--timeout-secs 15] [--config path] [--format json|text|markdown] [--compact] [--fail-on-duplicates]`
-- `mcp-vol fix [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--min-confidence high|medium] [--write] [--compact]`
+- `mcp-vol fix [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--min-confidence high|medium] [--write] [--compact]` (`--write` updates only the changed tool fields in place and keeps envelopes, `_meta`, and unknown keys)
 - `mcp-vol patch [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--compact]`
+  - Patch `path`s are standard RFC 6902 paths into the catalog in `ListToolsResult` shape, addressing tools by array index (`/tools/3/annotations/readOnlyHint`); apply the whole `patches[].operations` list in order with any JSON Patch library. Finding `json_pointer`s are name-keyed locators (`/tools/<name>/...`), not array pointers.
 - `mcp-vol plan [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--format markdown|json]`
 - `mcp-vol gen-eval [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--adversarial] [--compact]`
 - `mcp-vol eval [--tools FILE | --stdio "<cmd>" | --http "http://..."] --suite SUITE.json [--ranker bm25|tfidf|hybrid] [--top-k 3] [--min-top1 0.9] [--min-recall 1.0] [--format json|text|markdown]`
@@ -200,6 +201,7 @@ Install: `cargo binstall mcp-vol-cli` (prebuilt binary) or `cargo install mcp-vo
 - `mcp-vol init [--dir .] [--rmcp] [--force]`
 - `mcp-vol schema [audit|eval|diff|plan|patch|apply|compose|scan|compare|config]`
 - `mcp-vol rules [--format json|text]`
+- `mcp-vol badge [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--scan PATH] [--report REPORT.json] [--timeout-secs 15] [--config path] [--format markdown|json|svg] [--label mcp-vol] [--link URL]`
 - `mcp-vol mcp`
 
 ### Exit Codes

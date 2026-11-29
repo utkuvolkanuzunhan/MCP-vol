@@ -1055,3 +1055,202 @@ fn adversarial_stress_deep_nesting_cyclic_refs_giant_text_and_wire_fingerprint_s
     assert!(Catalog::from_mcp_json("   \n\t ").is_err());
     assert!(Catalog::from_mcp_json("{not json").is_err());
 }
+
+#[test]
+fn shared_ref_diamond_graph_is_audited_quickly_and_flagged_as_complex() {
+    // Each definition references the next one twice, so naive re-expansion of local `$ref`s
+    // would visit 2^40 nodes. The walker's node budget must keep this linear.
+    let mut defs = serde_json::Map::new();
+    let depth = 40;
+    for i in 0..depth {
+        defs.insert(
+            format!("D{i}"),
+            serde_json::json!({
+                "type": "object",
+                "allOf": [
+                    { "$ref": format!("#/$defs/D{}", i + 1) },
+                    { "$ref": format!("#/$defs/D{}", i + 1) }
+                ]
+            }),
+        );
+    }
+    defs.insert(
+        format!("D{depth}"),
+        serde_json::json!({
+            "type": "object",
+            "properties": { "leaf": { "type": "string", "description": "Leaf value." } }
+        }),
+    );
+    let input_schema = serde_json::json!({
+        "type": "object",
+        "properties": { "root": { "$ref": "#/$defs/D0", "description": "Root node." } },
+        "$defs": defs
+    });
+    let tool = mcp_vol::ToolSpec::new(
+        "diamond_tool",
+        Some("Returns a value computed from a nested definition graph."),
+        input_schema.as_object().unwrap().clone(),
+    );
+
+    let started = std::time::Instant::now();
+    let report = mcp_vol::Auditor::default().audit(&mcp_vol::Catalog::new([tool]));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "audit took {:?}",
+        started.elapsed()
+    );
+    let vol023 = report
+        .findings
+        .iter()
+        .find(|f| f.code == "VOL023")
+        .expect("pathological $ref graph must be reported as excessive complexity");
+    assert_eq!(vol023.evidence["ref_expansion_budget_exhausted"], true);
+}
+
+#[test]
+fn eval_scores_only_the_first_k_distinct_candidates_of_a_custom_ranker() {
+    use mcp_vol::{RankedTool, Ranker};
+
+    // A sloppy third-party ranker: ignores `top_k` and repeats a tool.
+    struct Sloppy;
+    impl Ranker for Sloppy {
+        fn rank(&self, _query: &str, _catalog: &Catalog, _top_k: usize) -> Vec<RankedTool> {
+            ["a", "a", "b", "c", "target"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| RankedTool {
+                    tool_name: (*name).to_string(),
+                    score: 10.0 - i as f32,
+                })
+                .collect()
+        }
+    }
+
+    let catalog =
+        Catalog::from_mcp_json(r#"[{"name":"a"},{"name":"b"},{"name":"c"},{"name":"target"}]"#)
+            .unwrap();
+    let suite = EvalSuite::new([EvalCase {
+        id: "c1".into(),
+        query: "anything".into(),
+        expected_tool: "target".into(),
+        acceptable_tools: vec!["target".into()],
+    }]);
+    // `target` is the 4th distinct tool, so it is outside the top 3.
+    let report = suite.run(&catalog, &Sloppy, 3);
+    assert_eq!(report.topk_hits, 0);
+    assert_eq!(report.recall_at_k, 0.0);
+    assert_eq!(report.mrr, 0.0);
+    assert!(report.failures[0].ranked_top_k.len() <= 3);
+
+    // A perfect ranking scores NDCG = 1.0 even when `acceptable_tools` repeats the primary tool.
+    let perfect = suite.run(
+        &catalog,
+        &{
+            struct Perfect;
+            impl Ranker for Perfect {
+                fn rank(&self, _q: &str, _c: &Catalog, _k: usize) -> Vec<RankedTool> {
+                    vec![RankedTool {
+                        tool_name: "target".into(),
+                        score: 1.0,
+                    }]
+                }
+            }
+            Perfect
+        },
+        3,
+    );
+    assert_eq!(perfect.ndcg_at_k, 1.0);
+}
+
+/// Minimal, strict RFC 6902 applier (add / replace / remove on objects and arrays) used to
+/// prove that `suggest_patches` output is a real JSON Patch, not a name-keyed look-alike.
+fn rfc6902_apply(doc: &mut Value, op: &mcp_vol::JsonPatchOp) -> Result<(), String> {
+    let tokens: Vec<String> = op
+        .path
+        .strip_prefix('/')
+        .ok_or_else(|| format!("path must start with '/': {}", op.path))?
+        .split('/')
+        .map(|t| t.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    let (last, parents) = tokens.split_last().ok_or("empty path")?;
+    let mut node = doc;
+    for t in parents {
+        node = match node {
+            Value::Object(m) => m
+                .get_mut(t)
+                .ok_or_else(|| format!("missing '{t}' in {}", op.path))?,
+            Value::Array(a) => {
+                let i: usize = t
+                    .parse()
+                    .map_err(|_| format!("bad index '{t}' in {}", op.path))?;
+                a.get_mut(i)
+                    .ok_or_else(|| format!("index {i} out of range in {}", op.path))?
+            }
+            _ => return Err(format!("cannot descend into scalar at {}", op.path)),
+        };
+    }
+    let obj = node
+        .as_object_mut()
+        .ok_or_else(|| format!("parent of {} is not an object", op.path))?;
+    match op.op.as_str() {
+        "add" => {
+            obj.insert(last.clone(), op.value.clone().ok_or("add without value")?);
+        }
+        "replace" => {
+            let slot = obj
+                .get_mut(last)
+                .ok_or_else(|| format!("replace target missing: {}", op.path))?;
+            *slot = op.value.clone().ok_or("replace without value")?;
+        }
+        "remove" => {
+            obj.remove(last)
+                .ok_or_else(|| format!("remove target missing: {}", op.path))?;
+        }
+        other => return Err(format!("unsupported op {other}")),
+    }
+    Ok(())
+}
+
+#[test]
+fn patch_sets_apply_with_a_standard_rfc6902_applier_and_match_apply_patches() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = vec![root.join("examples/sample_tools.json")];
+    for entry in std::fs::read_dir(root.join("benchmarks/catalogs")).unwrap() {
+        files.push(entry.unwrap().path());
+    }
+    files.sort();
+    let mut total_ops = 0usize;
+    for path in files {
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let catalog = Catalog::from_mcp_json(&raw).unwrap();
+        let report = Auditor::default().audit(&catalog);
+        let patches = mcp_vol::suggest_patches(&catalog, &report);
+
+        // Apply every operation, in order, to the catalog in `ListToolsResult` shape.
+        let mut doc = json!({ "tools": catalog.tools() });
+        for patch in &patches.patches {
+            for op in &patch.operations {
+                rfc6902_apply(&mut doc, op)
+                    .unwrap_or_else(|e| panic!("{}: {} {e}", path.display(), patch.code));
+                total_ops += 1;
+            }
+        }
+
+        let via_rfc6902 = Catalog::from_mcp_json(&doc.to_string()).unwrap();
+        let (via_apply, _) = mcp_vol::apply_patches(
+            &catalog,
+            &AuditConfig::default(),
+            mcp_vol::PatchConfidence::Medium,
+        );
+        assert_eq!(
+            serde_json::to_value(via_rfc6902.tools()).unwrap(),
+            serde_json::to_value(via_apply.tools()).unwrap(),
+            "{}: standard RFC 6902 application diverges from apply_patches",
+            path.display()
+        );
+    }
+    assert!(
+        total_ops > 50,
+        "expected real patch coverage, got {total_ops} ops"
+    );
+}

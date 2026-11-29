@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -23,7 +23,9 @@ pub enum PatchConfidence {
 pub struct JsonPatchOp {
     /// RFC 6902 operation name (`"add"`, `"replace"`, or `"remove"`).
     pub op: String,
-    /// RFC 6901 JSON Pointer path relative to the catalog root (`/tools/<tool>/...`).
+    /// RFC 6901 JSON Pointer into the catalog in MCP `ListToolsResult` shape
+    /// (`{"tools": [...]}`), addressing the tool by array index (`/tools/3/annotations`).
+    /// The whole [`PatchSet`] applies in order with any standard RFC 6902 implementation.
     pub path: String,
     /// Value to add or replace (omitted for `"remove"`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -95,23 +97,25 @@ pub fn suggest_patches(catalog: &Catalog, report: &AuditReport) -> PatchSet {
     ];
 
     for finding in &report.findings {
-        let Some(tool) = catalog.get(&finding.tool) else {
+        let Some(tool_idx) = catalog.tools().iter().position(|t| t.name == finding.tool) else {
             continue;
         };
-        let ptr_tool = escape_pointer(&tool.name);
+        let tool = &catalog.tools()[tool_idx];
+        // Index-addressed so the operations are valid RFC 6902 against `{"tools": [...]}`.
+        let ptr_tool = tool_idx.to_string();
 
         match finding.code.as_str() {
             "VOL006" => {
                 let mut ops = Vec::new();
                 if finding.json_pointer.ends_with("/readOnlyHint") {
                     ops.push(JsonPatchOp {
-                        op: "replace".into(),
+                        op: "add".into(),
                         path: format!("/tools/{ptr_tool}/annotations/readOnlyHint"),
                         value: Some(json!(false)),
                     });
                     if leading_name_verb(&tool.name, DESTRUCTIVE_VERBS).is_some() {
                         ops.push(JsonPatchOp {
-                            op: "replace".into(),
+                            op: "add".into(),
                             path: format!("/tools/{ptr_tool}/annotations/destructiveHint"),
                             value: Some(json!(true)),
                         });
@@ -119,13 +123,13 @@ pub fn suggest_patches(catalog: &Catalog, report: &AuditReport) -> PatchSet {
                 } else if finding.json_pointer.ends_with("/destructiveHint") {
                     let read_only = infer_polarity(&tool.name, None) == ActionPolarity::Read;
                     ops.push(JsonPatchOp {
-                        op: "replace".into(),
+                        op: "add".into(),
                         path: format!("/tools/{ptr_tool}/annotations/destructiveHint"),
                         value: Some(json!(!read_only)),
                     });
                     if read_only {
                         ops.push(JsonPatchOp {
-                            op: "replace".into(),
+                            op: "add".into(),
                             path: format!("/tools/{ptr_tool}/annotations/readOnlyHint"),
                             value: Some(json!(true)),
                         });
@@ -155,16 +159,33 @@ pub fn suggest_patches(catalog: &Catalog, report: &AuditReport) -> PatchSet {
                     tool: tool.name.clone(),
                     confidence: PatchConfidence::Medium,
                     rationale: "Infer baseline MCP ToolAnnotations from tool name polarity (verify against actual handler implementation).".into(),
-                    operations: vec![JsonPatchOp {
-                        op: "add".into(),
-                        path: format!("/tools/{ptr_tool}/annotations"),
-                        value: Some(json!({
-                            "readOnlyHint": is_read,
-                            "destructiveHint": is_destructive,
-                            "idempotentHint": is_read,
-                            "openWorldHint": is_open_world
-                        })),
-                    }],
+                    operations: if tool.annotations.is_some() {
+                        // Keep existing annotation members (e.g. `title`): add each hint.
+                        [
+                            ("readOnlyHint", is_read),
+                            ("destructiveHint", is_destructive),
+                            ("idempotentHint", is_read),
+                            ("openWorldHint", is_open_world),
+                        ]
+                        .into_iter()
+                        .map(|(field, val)| JsonPatchOp {
+                            op: "add".into(),
+                            path: format!("/tools/{ptr_tool}/annotations/{field}"),
+                            value: Some(json!(val)),
+                        })
+                        .collect()
+                    } else {
+                        vec![JsonPatchOp {
+                            op: "add".into(),
+                            path: format!("/tools/{ptr_tool}/annotations"),
+                            value: Some(json!({
+                                "readOnlyHint": is_read,
+                                "destructiveHint": is_destructive,
+                                "idempotentHint": is_read,
+                                "openWorldHint": is_open_world
+                            })),
+                        }]
+                    },
                 });
             }
             "VOL016" => {
@@ -204,17 +225,29 @@ pub fn suggest_patches(catalog: &Catalog, report: &AuditReport) -> PatchSet {
                     tool: tool.name.clone(),
                     confidence: PatchConfidence::Medium,
                     rationale: "Add an optional `limit` parameter with a sensible cap to prevent unbounded context-window output.".into(),
-                    operations: vec![JsonPatchOp {
-                        op: "add".into(),
-                        path: format!("/tools/{ptr_tool}/inputSchema/properties/limit"),
-                        value: Some(json!({
+                    operations: {
+                        let limit = json!({
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 100,
                             "default": 50,
                             "description": "Maximum number of items to return per call (default 50, max 100)."
-                        })),
-                    }],
+                        });
+                        // RFC 6902 `add` needs the parent to exist; create `properties` if absent.
+                        if tool.input_schema.get("properties").is_some_and(Value::is_object) {
+                            vec![JsonPatchOp {
+                                op: "add".into(),
+                                path: format!("/tools/{ptr_tool}/inputSchema/properties/limit"),
+                                value: Some(limit),
+                            }]
+                        } else {
+                            vec![JsonPatchOp {
+                                op: "add".into(),
+                                path: format!("/tools/{ptr_tool}/inputSchema/properties"),
+                                value: Some(json!({ "limit": limit })),
+                            }]
+                        }
+                    },
                 });
             }
             "VOL020" => {
@@ -346,7 +379,6 @@ pub fn apply_patches(
     let patch_set = suggest_patches(catalog, &before);
 
     let mut tools = catalog.tools().to_vec();
-    let mut name_redirects: BTreeMap<String, String> = BTreeMap::new();
     let mut applied_patch_count = 0usize;
     let mut skipped_patch_count = 0usize;
     let mut applied_codes_set: BTreeSet<String> = BTreeSet::new();
@@ -356,77 +388,76 @@ pub fn apply_patches(
             skipped_patch_count += 1;
             continue;
         }
-        let target_name = name_redirects
-            .get(&patch.tool)
-            .cloned()
-            .unwrap_or_else(|| patch.tool.clone());
-        let Some(tool_idx) = tools.iter().position(|t| t.name == target_name) else {
+        // Paths are index-addressed, so a rename by an earlier patch cannot misroute this one.
+        let Some(tool_idx) = patch
+            .operations
+            .first()
+            .and_then(|op| op.path.strip_prefix("/tools/"))
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|idx| idx.parse::<usize>().ok())
+            .filter(|idx| *idx < tools.len())
+        else {
             skipped_patch_count += 1;
             continue;
         };
 
         let mut applied_any = false;
         for op in &patch.operations {
-            if op.path.ends_with("/annotations/readOnlyHint") && op.op == "replace" {
-                if let Some(val) = op.value.as_ref().and_then(Value::as_bool) {
-                    let hints = tools[tool_idx]
-                        .annotations
-                        .get_or_insert_with(ToolHints::default);
-                    hints.read_only_hint = Some(val);
-                    applied_any = true;
-                }
-            } else if op.path.ends_with("/annotations/destructiveHint") && op.op == "replace" {
-                if let Some(val) = op.value.as_ref().and_then(Value::as_bool) {
-                    let hints = tools[tool_idx]
-                        .annotations
-                        .get_or_insert_with(ToolHints::default);
-                    hints.destructive_hint = Some(val);
-                    applied_any = true;
-                }
-            } else if op.path.ends_with("/annotations") && op.op == "add" {
-                if let Some(val) = &op.value {
-                    if let Ok(hints) = serde_json::from_value::<ToolHints>(val.clone()) {
-                        tools[tool_idx].annotations = Some(hints);
+            // Every path is `/tools/<index>/<field...>`; dispatch on the field part.
+            let field = op
+                .path
+                .strip_prefix("/tools/")
+                .and_then(|rest| rest.split_once('/'))
+                .map_or("", |(_, field)| field);
+            let value = op.value.as_ref();
+            let tool = &mut tools[tool_idx];
+            match (op.op.as_str(), field) {
+                ("add" | "replace", "annotations") => {
+                    if let Some(hints) =
+                        value.and_then(|v| serde_json::from_value::<ToolHints>(v.clone()).ok())
+                    {
+                        tool.annotations = Some(hints);
                         applied_any = true;
                     }
                 }
-            } else if op.path.ends_with("/outputSchema") && op.op == "remove" {
-                tools[tool_idx].output_schema = None;
-                applied_any = true;
-            } else if op.path.ends_with("/inputSchema/type")
-                && (op.op == "add" || op.op == "replace")
-            {
-                if let Some(val) = &op.value {
-                    tools[tool_idx]
-                        .input_schema
-                        .insert("type".to_string(), val.clone());
+                ("add" | "replace", hint) if hint.starts_with("annotations/") => {
+                    if let Some(val) = value.and_then(Value::as_bool) {
+                        let hints = tool.annotations.get_or_insert_with(ToolHints::default);
+                        let slot = match &hint["annotations/".len()..] {
+                            "readOnlyHint" => Some(&mut hints.read_only_hint),
+                            "destructiveHint" => Some(&mut hints.destructive_hint),
+                            "idempotentHint" => Some(&mut hints.idempotent_hint),
+                            "openWorldHint" => Some(&mut hints.open_world_hint),
+                            _ => None,
+                        };
+                        if let Some(slot) = slot {
+                            *slot = Some(val);
+                            applied_any = true;
+                        }
+                    }
+                }
+                ("remove", "outputSchema") => {
+                    tool.output_schema = None;
                     applied_any = true;
                 }
-            } else if op.path.ends_with("/inputSchema/required") && op.op == "replace" {
-                if let Some(val) = &op.value {
-                    tools[tool_idx]
-                        .input_schema
-                        .insert("required".to_string(), val.clone());
-                    applied_any = true;
-                }
-            } else if op.path.ends_with("/name") && op.op == "replace" {
-                if let Some(new_name) = op.value.as_ref().and_then(Value::as_str) {
-                    let collision = tools
-                        .iter()
-                        .enumerate()
-                        .any(|(i, t)| i != tool_idx && t.name == new_name);
-                    if !collision {
-                        let old_name = tools[tool_idx].name.clone();
-                        tools[tool_idx].name = new_name.to_string();
-                        name_redirects.insert(old_name, new_name.to_string());
+                ("add" | "replace", "inputSchema/type" | "inputSchema/required") => {
+                    if let Some(val) = value {
+                        let key = &field["inputSchema/".len()..];
+                        tool.input_schema.insert(key.to_string(), val.clone());
                         applied_any = true;
                     }
                 }
-            } else if let Some((_, prop_raw)) = op.path.split_once("/inputSchema/properties/") {
-                if op.op == "add" {
-                    if let Some(val) = &op.value {
-                        let prop_name = unescape_pointer(prop_raw);
-                        let props_entry = tools[tool_idx]
+                ("add", "inputSchema/properties") => {
+                    if let Some(val) = value {
+                        tool.input_schema
+                            .insert("properties".to_string(), val.clone());
+                        applied_any = true;
+                    }
+                }
+                ("add", prop) if prop.starts_with("inputSchema/properties/") => {
+                    if let Some(val) = value {
+                        let prop_name = unescape_pointer(&prop["inputSchema/properties/".len()..]);
+                        let props_entry = tool
                             .input_schema
                             .entry("properties".to_string())
                             .or_insert_with(|| Value::Object(Map::new()));
@@ -436,6 +467,19 @@ pub fn apply_patches(
                         }
                     }
                 }
+                ("replace", "name") => {
+                    if let Some(new_name) = value.and_then(Value::as_str) {
+                        let collision = tools
+                            .iter()
+                            .enumerate()
+                            .any(|(i, t)| i != tool_idx && t.name == new_name);
+                        if !collision {
+                            tools[tool_idx].name = new_name.to_string();
+                            applied_any = true;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -470,10 +514,6 @@ pub fn apply_patches(
 
 fn round2_f64(v: f32) -> f64 {
     (f64::from(v) * 100.0).round() / 100.0
-}
-
-fn escape_pointer(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
 }
 
 fn unescape_pointer(segment: &str) -> String {
