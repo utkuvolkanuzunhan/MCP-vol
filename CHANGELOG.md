@@ -18,7 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Authenticated and HTTPS `--http` sources (CLI):** global `--header "Name: value"` (repeatable) and `--bearer-token-env VAR` (sends `Authorization: Bearer` from an environment variable, keeping tokens out of shell history). `https://` URLs work with the opt-in `https` Cargo feature (`cargo install mcp-vol-cli --features https`), which uses pure-Rust `rustls` + Mozilla roots and no async runtime; `--ca-cert` adds a private CA. The default build is unchanged and dependency-free. Header values are validated against CR/LF injection, client-managed headers (`Host`, `Content-Length`, `Mcp-Session-Id`, ...) cannot be overridden, URL-embedded credentials are rejected, and a warning is printed when `Authorization` would go over plain `http://` to a non-loopback host. Full OAuth flows are out of scope; pass an already-issued access token.
 
+- **npm and PyPI distribution (`npx mcp-vol`, `uvx mcp-vol`, `pipx run mcp-vol`):** the release workflow now repackages the exact prebuilt binaries as an `mcp-vol` npm launcher with five `mcp-vol-<os>-<cpu>` platform packages (`optionalDependencies`, no postinstall script, npm provenance) and as `py3-none-<platform>` binary wheels published with PyPI trusted publishing. Packaging lives in `packaging/build_packages.py` (standard library only, reproducible wheels) with tests run in CI. `server.json` lists the npm and PyPI packages for the MCP Registry.
+- **Linux arm64 and static Linux binaries:** releases add `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` archives that run on any distro (glibc or musl); `action.yml` uses the arm64 build on `Linux-aarch64` runners.
+
 ### Changed
+- Release binaries are built with the `https` feature, are stripped with thin LTO (about 20% smaller), and the Windows binary statically links the C runtime (no Visual C++ redistributable needed). Each Unix binary self-audits over stdio before it is packaged.
 - `SourceLanguage` is now `#[non_exhaustive]` so future scanner languages are not breaking changes.
 - `--stdio` and `--http` share one pagination loop (`pagination.rs`). A repeated cursor, a non-string `nextCursor`, or more than 100 pages now fails with an actionable error instead of silently auditing a truncated catalog.
 

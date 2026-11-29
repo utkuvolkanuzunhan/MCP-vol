@@ -180,7 +180,7 @@ Scoring scale: `1.0–5.0` across 6 dimensions (`purpose_clarity`, `usage_guidel
 
 ## 6. CLI Commands, Flags, Exit Codes & Structured JSON Errors
 
-Install: `cargo binstall mcp-vol-cli` (prebuilt binary) or `cargo install mcp-vol-cli` (source).
+Install: `npx mcp-vol` (npm), `uvx mcp-vol` or `pipx run mcp-vol` (PyPI), `cargo binstall mcp-vol-cli` (prebuilt binary) or `cargo install mcp-vol-cli` (source). npm and PyPI packages start at v0.2.0.
 
 ### All Subcommands
 

@@ -18,7 +18,7 @@
 - **Project scaffolding:** `mcp-vol init --rmcp`
 - **Self-describing output schemas (10 targets):** `mcp-vol schema audit|eval|diff|plan|patch|apply|compose|scan|compare|config`
 - **Stdio MCP server (7 read-only tools, 5.00/5.00 self-audited):** `mcp-vol mcp`
-- **Install CLI:** `cargo binstall mcp-vol-cli` or `cargo install mcp-vol-cli`
+- **Install CLI:** `npx mcp-vol` (Node), `uvx mcp-vol` / `pipx run mcp-vol` (Python), `cargo binstall mcp-vol-cli` or `cargo install mcp-vol-cli` (Rust); npm and PyPI from v0.2.0
 
 ## Documentation
 
