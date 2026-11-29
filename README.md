@@ -11,7 +11,7 @@ It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with
 [![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](https://www.rust-lang.org)
 
 - **Catches what makes agents pick the wrong tool:** 24 rules (`VOL001`–`VOL024`) for vague purpose, missing parameter docs, contradictory annotations, broken schemas, hidden Unicode, and token bloat.
-- **Works on any MCP server:** JSON catalogs, live `stdio` / Streamable HTTP servers, or a zero-build source scan of Rust (`rmcp`), TypeScript and Python.
+- **Works on any MCP server:** JSON catalogs, live `stdio` / Streamable HTTP servers, or a zero-build source scan of Rust (`rmcp`), TypeScript, Python and Go.
 - **Fits CI:** SARIF 2.1.0 with `file:line:column`, a drop-in GitHub Action, and RFC 6902 auto-fixes for mechanical defects.
 - **Tiny core:** 3 dependencies (`serde`, `serde_json`, `thiserror`). No LLM SDK, no async runtime, no HTTP client.
 
@@ -44,7 +44,7 @@ When MCP catalogs grow — or when agents mount 4–6 MCP servers simultaneously
 - **97.1%** of public MCP tool descriptions contain at least one quality smell and **56%** fail to state their purpose clearly ([arXiv 2602.14878](https://arxiv.org/html/2602.14878)).
 - **~70%** of public MCP tools omit per-parameter descriptions ([arXiv 2602.18914](https://arxiv.org/abs/2602.18914)).
 - Existing quality scorers (e.g., [Glama TDQS](https://github.com/glama-ai/tool-definition-quality-score)) rely on an LLM judge—great for registries, but slow, costly, and non-deterministic in CI.
-- `mcp-vol` delivers **Clippy / Ruff-speed deterministic checks** across **24 research-backed rules (`VOL001`–`VOL024`)** aligned with the 6-dimension rubric (**Purpose Clarity, Usage Guidelines, Behavioral Transparency, Parameter Semantics, Conciseness, Contextual Completeness**), **zero-build static Rust (`rmcp`) / TypeScript / Python source scanning**, **multi-server composition & deferral planning**, **structural JSON Schema integrity + recursive `$ref` walking**, **mechanical RFC 6902 auto-repair (`fix` / `patch`)**, **prompt-cache drift diffs**, and a **pre-indexed 39.6 µs/query `Bm25Index` + explainability + NDCG@k eval harness** — all with **$0 LLM spend** and **3 core dependencies (`serde`, `serde_json`, `thiserror`)**.
+- `mcp-vol` delivers **Clippy / Ruff-speed deterministic checks** across **24 research-backed rules (`VOL001`–`VOL024`)** aligned with the 6-dimension rubric (**Purpose Clarity, Usage Guidelines, Behavioral Transparency, Parameter Semantics, Conciseness, Contextual Completeness**), **zero-build static Rust (`rmcp`) / TypeScript / Python / Go source scanning**, **multi-server composition & deferral planning**, **structural JSON Schema integrity + recursive `$ref` walking**, **mechanical RFC 6902 auto-repair (`fix` / `patch`)**, **prompt-cache drift diffs**, and a **pre-indexed 39.6 µs/query `Bm25Index` + explainability + NDCG@k eval harness** — all with **$0 LLM spend** and **3 core dependencies (`serde`, `serde_json`, `thiserror`)**.
 
 ### Closed-Loop AI Agent Workflow (Built for Agents, Not Hand-Coding)
 
@@ -61,7 +61,7 @@ flowchart LR
 
 Every API, error, and output is engineered for **AI coding agents writing and executing code** without guesswork:
 - **Zero-boilerplate Rust API (`#![deny(missing_docs)]`):** One-line `use mcp_vol::prelude::*;`, 1-line facades (`audit_json`, `assert_catalog_clean`, `audit_rmcp`, `assert_rmcp_tools_clean`, `scan_path`, `compose_catalogs`, `explain_query`, `compare_rankers`), and `#[diagnostic::on_unimplemented]` compiler hints on [`Ranker`](crates/mcp-vol/src/ranker.rs)
-- **Zero-build multi-language static scanning (`mcp-vol scan ./src`):** Extracts MCP tools directly from **Rust (`rmcp` `#[tool]`)**, **TypeScript/JS (`@modelcontextprotocol/sdk` + Zod)**, and **Python (`FastMCP` / `Field`)** with exact `file:line:column` **SARIF 2.1.0 `physicalLocation`** annotations for GitHub PR inline diffs
+- **Zero-build multi-language static scanning (`mcp-vol scan ./src`):** Extracts MCP tools directly from **Rust (`rmcp` `#[tool]`)**, **TypeScript/JS (`@modelcontextprotocol/sdk` + Zod)**, **Python (`FastMCP` / `Field`)**, and **Go (`mcp-go` `NewTool` / official go-sdk `mcp.AddTool`)** with exact `file:line:column` **SARIF 2.1.0 `physicalLocation`** annotations for GitHub PR inline diffs
 - **Multi-server stack composition (`mcp-vol compose`):** Parses `claude_desktop_config.json` / `.mcp.json` / `.cursor/mcp.json`, attributes per-server token/USD share, detects cross-server duplicate & semantic collisions, simulates `<server>_` namespacing, and recommends on-demand deferral
 - **Pre-indexed `Bm25Index` + IR diagnostics:** **39.6 µs/query over 1,000 tools (495.6× faster than stateless BM25)**, per-term/per-field `mcp-vol explain`, graded **NDCG@k** & per-tool accuracy, adversarial sibling eval synthesis (`gen-eval --adversarial`), and side-by-side `compare-rankers`
 - **Deterministic RFC 6902 Auto-Fix (`mcp-vol fix` / `mcp-vol patch` / `apply_patches`):** Mechanically repairs `VOL006`, `VOL007`, `VOL016`, `VOL017`, `VOL018`, `VOL020`, and `VOL021` with verified before/after score lift and guaranteed idempotency
@@ -107,7 +107,7 @@ cargo binstall mcp-vol-cli
 # Bootstrap `.mcp-vol.json` (and optional `tests/mcp_vol_gate.rs` with `--rmcp`)
 mcp-vol init --rmcp
 
-# Zero-build static source scan across Rust (rmcp), TypeScript (SDK/Zod), and Python (FastMCP)
+# Zero-build static source scan across Rust (rmcp), TypeScript (SDK/Zod), Python (FastMCP), and Go (mcp-go / go-sdk)
 mcp-vol scan ./src --format sarif > mcp-vol.sarif
 
 # Audit a JSON catalog, live stdio server, or local Streamable HTTP MCP server
@@ -151,6 +151,16 @@ Downloads the prebuilt release binary in ~1 second (works natively in TypeScript
     format: markdown
     fail-on: error
     sarif-output: mcp-vol.sarif
+```
+
+**pre-commit:** with `mcp-vol` on `PATH` (`cargo binstall mcp-vol-cli`), add the static scan hook to `.pre-commit-config.yaml`:
+
+```yaml
+- repo: https://github.com/utkuvolkanuzunhan/MCP-vol
+  rev: v0.2.0
+  hooks:
+    - id: mcp-vol-scan
+      args: ["./src", "--format", "text", "--fail-on", "error"]
 ```
 
 ### 3. Rust Library + `rmcp` v3.12 CI Gate & Sub-Millisecond `Bm25Index`
