@@ -249,6 +249,8 @@ Exposed MCP tools (7 read-only, deterministic, zero-network tools with full `out
 
 Run `mcp-vol rules --format json` to inspect the full machine-readable rule registry.
 
+**A field that is open on purpose.** `VOL010` is a name heuristic (`warn`, never fails the default `--fail-on error` gate). When a closed-sounding parameter such as `provider` or `type` is deliberately free text, either give it a `pattern` that states the accepted shape (e.g. `^[a-z0-9_]+$`, which also tells the model what to send), or turn the rule off for the repository with `"disabled_rules": ["VOL010"]` in `.mcp-vol.json`. Rules are switched off per repository, not per field.
+
 ---
 
 ## Pluggable `Ranker` Trait & Pre-Indexed `Bm25Index`
