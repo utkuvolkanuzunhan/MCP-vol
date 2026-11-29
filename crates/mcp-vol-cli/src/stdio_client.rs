@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,9 @@ use mcp_vol::Catalog;
 use serde_json::{json, Value};
 
 use crate::pagination::collect_tools_list_pages;
+
+/// Bytes of server stderr kept for error messages; the rest is drained and discarded.
+const STDERR_KEEP_BYTES: usize = 4096;
 
 /// Default wall-clock timeout for `--stdio` MCP server handshake and `tools/list`.
 pub const DEFAULT_STDIO_TIMEOUT_SECS: u64 = 15;
@@ -63,23 +67,42 @@ pub fn fetch_catalog_over_stdio(command_line: &str, timeout: Duration) -> Result
         }
     });
 
-    // Drain stderr (bounded to 4 KiB) so noisy servers never deadlock on a full pipe and
-    // error messages can surface actionable diagnostics.
-    let stderr_handle = thread::spawn(move || -> String {
-        let Some(err_stream) = stderr else {
-            return String::new();
-        };
-        let mut buf = Vec::new();
-        let _ = err_stream.take(4096).read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).trim().to_string()
-    });
+    // Keep the first 4 KiB of stderr for diagnostics, then keep draining (and discarding) the
+    // rest until the pipe closes. Closing the pipe early would make a chatty server die with
+    // EPIPE / SIGPIPE on its next log line, and a full pipe would block it.
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (stderr_done_tx, stderr_done_rx) = mpsc::channel::<()>();
+    if let Some(mut err_stream) = stderr {
+        let buf = Arc::clone(&stderr_buf);
+        thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match err_stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut kept) = buf.lock() {
+                            let room = STDERR_KEEP_BYTES.saturating_sub(kept.len());
+                            kept.extend_from_slice(&chunk[..n.min(room)]);
+                        }
+                    }
+                }
+            }
+            let _ = stderr_done_tx.send(());
+        });
+    }
 
     let deadline = Instant::now() + timeout;
     let outcome = run_mcp_handshake_and_list(&mut stdin, &rx, deadline);
 
     drop(stdin);
     terminate_child(&mut child);
-    let stderr_text = stderr_handle.join().unwrap_or_default();
+    // A grandchild (e.g. `npx` -> `node`) can keep stderr open after the child is killed, so
+    // wait only briefly for the drain thread instead of joining it.
+    let _ = stderr_done_rx.recv_timeout(Duration::from_millis(500));
+    let stderr_text = stderr_buf
+        .lock()
+        .map(|kept| String::from_utf8_lossy(&kept).trim().to_string())
+        .unwrap_or_default();
 
     outcome.map_err(|msg| {
         if stderr_text.is_empty() {

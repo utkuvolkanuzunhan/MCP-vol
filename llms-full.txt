@@ -185,9 +185,9 @@ Install: `cargo binstall mcp-vol-cli` (prebuilt binary) or `cargo install mcp-vo
 ### All Subcommands
 
 - `mcp-vol check [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--format json|text|markdown|sarif] [--compact] [--max-findings N] [--fail-on error|warn|info|none] [--collision-threshold 0.72] [--max-tool-tokens 250] [--max-catalog-tokens 15000] [--disable VOL013]`
-- `mcp-vol scan <PATH> [--config path] [--format json|text|markdown|sarif] [--emit-catalog] [--compact] [--max-findings N] [--fail-on error|warn|info|none]`
+- `mcp-vol scan <PATH> [--config path] [--format json|text|markdown|sarif] [--emit-catalog] [--compact] [--max-findings N] [--fail-on error|warn|info|none] [--allow-empty]` (exits 2 with `NO_TOOLS_FOUND` when no tools are discovered, unless `--allow-empty`)
 - `mcp-vol compose [--server name=path|stdio:cmd|http://url]... [--mcp-config path] [--timeout-secs 15] [--config path] [--format json|text|markdown] [--compact] [--fail-on-duplicates]`
-- `mcp-vol fix [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--min-confidence high|medium] [--write] [--compact]`
+- `mcp-vol fix [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--min-confidence high|medium] [--write] [--compact]` (`--write` updates only the changed tool fields in place and keeps envelopes, `_meta`, and unknown keys)
 - `mcp-vol patch [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--compact]`
 - `mcp-vol plan [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--format markdown|json]`
 - `mcp-vol gen-eval [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--adversarial] [--compact]`

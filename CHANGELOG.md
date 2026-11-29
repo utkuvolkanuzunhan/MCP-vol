@@ -20,12 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`fastembed` embedding-ranker example (`examples/fastembed-ranker`):** standalone crate implementing `Ranker` with local `fastembed` embeddings and a BM25 + embedding Reciprocal Rank Fusion, benchmarked with `compare_rankers`. It is not a workspace member, so neither the libraries nor CI pull in ONNX Runtime.
 
 ### Changed
+- **`mcp-vol scan` fails on an empty result:** when no MCP tools are discovered it now exits 2 with `NO_TOOLS_FOUND` instead of passing with 5.00/5.00, so a wrong path or an unsupported registration pattern cannot turn CI green silently. Pass `--allow-empty` to keep the old behavior.
 - `SourceLanguage` is now `#[non_exhaustive]` so future scanner languages are not breaking changes.
 - `--stdio` and `--http` share one pagination loop (`pagination.rs`). A repeated cursor, a non-string `nextCursor`, or more than 100 pages now fails with an actionable error instead of silently auditing a truncated catalog.
 
 ### Fixed
 - **Exponential `$ref` expansion (hang / DoS):** a ~3 KB `inputSchema` whose local definitions each reference the next one twice (`allOf: [{"$ref": B}, {"$ref": B}]`) made `check`, `scan`, and the `mcp-vol mcp` tools run for minutes. Both schema walkers now stop after 10,000 visited nodes, and such schemas are reported as `VOL023` with `evidence.ref_expansion_budget_exhausted = true`.
 - **Eval metrics with third-party rankers:** `EvalSuite::run` now scores only the first `k` distinct candidates, so a `Ranker` that ignores `top_k` or repeats a tool can no longer inflate Recall@k, MRR, or NDCG@k. A perfect ranking also scores NDCG = 1.0 when `acceptable_tools` repeats the primary tool.
+- **`--stdio` with chatty servers:** mcp-vol stopped reading the child's stderr after 4 KiB and closed the pipe, so a server that kept logging died of `EPIPE` / `SIGPIPE` and could not be audited. stderr is now drained until the child exits (the first 4 KiB are still kept for error messages), and a grandchild holding the pipe open (e.g. `npx` -> `node`) can no longer stall shutdown.
+- **`fix --write` data loss:** the file was rewritten from the parsed catalog, dropping JSON-RPC envelopes, `nextCursor`, `_meta`, vendor `x-*` keys, and unknown annotation fields, and turning a bare array into `{"tools": [...]}`. Only the tool fields a patch changed are now written back into the original document.
+- **`mcp-vol mcp` protocol conformance:** `initialize` negotiates the protocol version (echoes a supported one, otherwise answers with `2025-11-25`) instead of echoing any string; JSON-RPC batches get a `-32600` error instead of no response; unknown tool names are a `-32602` protocol error.
+- `--http` refuses responses larger than 64 MiB instead of buffering without limit.
 - `VOL006` fix hints name the wire fields (`annotations.readOnlyHint`, `destructiveHint`) instead of Rust-only `Some(...)` syntax, so they read correctly for TypeScript, Python, and Go servers.
 
 ### Known limitations
