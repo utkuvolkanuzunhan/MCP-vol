@@ -65,7 +65,7 @@ Every API, error, and output is engineered for **AI coding agents writing and ex
 - **Multi-server stack composition (`mcp-vol compose`):** Parses `claude_desktop_config.json` / `.mcp.json` / `.cursor/mcp.json`, attributes per-server token/USD share, detects cross-server duplicate & semantic collisions, simulates `<server>_` namespacing, and recommends on-demand deferral
 - **Pre-indexed `Bm25Index` + IR diagnostics:** **39.6 µs/query over 1,000 tools (495.6× faster than stateless BM25)**, per-term/per-field `mcp-vol explain`, graded **NDCG@k** & per-tool accuracy, adversarial sibling eval synthesis (`gen-eval --adversarial`), and side-by-side `compare-rankers`
 - **Deterministic RFC 6902 Auto-Fix (`mcp-vol fix` / `mcp-vol patch` / `apply_patches`):** Mechanically repairs `VOL006`, `VOL007`, `VOL016`, `VOL017`, `VOL018`, `VOL020`, and `VOL021` with verified before/after score lift and guaranteed idempotency
-- **Canonical JSON (default)** with `--compact` single-line output, `--max-findings <N>` caps, structured JSON stderr error envelopes, **10 Draft 2020-12 JSON Schemas (`mcp-vol schema ...`)**, **local Streamable HTTP (`--http`)** + hardened `--stdio` inspection, **7-tool self-audited `mcp-vol mcp` server (5.00/5.00 Tier A)**, and distroless **`Dockerfile`**
+- **Canonical JSON (default)** with `--compact` single-line output, `--max-findings <N>` caps, structured JSON stderr error envelopes, **10 Draft 2020-12 JSON Schemas (`mcp-vol schema ...`)**, **Streamable HTTP (`--http`, with `--header` / `--bearer-token-env` auth and opt-in `https` TLS)** + hardened `--stdio` inspection, **7-tool self-audited `mcp-vol mcp` server (5.00/5.00 Tier A)**, and distroless **`Dockerfile`**
 - **Agent discovery ready out of the box:** ships with [`llms.txt`](llms.txt), [`llms-full.txt`](llms-full.txt), [`context7.json`](context7.json), [`server.json`](server.json), [`skills/mcp-vol-audit/SKILL.md`](skills/mcp-vol-audit/SKILL.md), [`AGENTS.md`](AGENTS.md), and fast prebuilt-binary GitHub Action [`action.yml`](action.yml)
 
 ---
@@ -151,6 +151,14 @@ Downloads the prebuilt release binary in ~1 second (works natively in TypeScript
     format: markdown
     fail-on: error
     sarif-output: mcp-vol.sarif
+```
+
+**Remote / authenticated servers:** `https://` support is an opt-in build feature (pure-Rust `rustls`, the default build stays dependency-free):
+
+```bash
+cargo install mcp-vol-cli --features https
+MCP_TOKEN=... mcp-vol check --http https://mcp.example.com/mcp --bearer-token-env MCP_TOKEN
+# Other schemes: --header "X-Api-Key: ..." (repeatable); private CAs: --ca-cert ca.pem
 ```
 
 **pre-commit:** with `mcp-vol` on `PATH` (`cargo binstall mcp-vol-cli`), add the static scan hook to `.pre-commit-config.yaml`:
