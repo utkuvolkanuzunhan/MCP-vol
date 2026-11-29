@@ -1,15 +1,28 @@
 # Security Policy
 
-## Scope & Threat Model
+## Supported versions
 
-- **`mcp-vol` library (`crates/mcp-vol`):** Purely local, deterministic in-memory analysis over JSON/Rust structs (plus read-only local source file traversal when the caller explicitly invokes `scan_path`). Performs **no network I/O and no subprocess execution**.
-- **`mcp-vol` CLI (`--stdio`, `--http`, `scan`, `fix --write`, `init`):**
-  - `--stdio` spawns the exact command line explicitly provided by the caller to run the MCP `initialize` / `tools/list` handshake; never pass untrusted command strings. A hard wall-clock deadline (`--timeout-secs`, default 15s) terminates unresponsive child processes.
-  - `--http` performs plain `http://` JSON-RPC requests over `std::net::TcpStream` strictly to the caller-supplied local endpoint URL with bounded read/write timeouts.
-  - `scan` reads source files read-only; `fix` is read-only unless `--write` is explicitly passed; `init` only writes `.mcp-vol.json` (and `tests/mcp_vol_gate.rs` with `--rmcp`) in the requested directory.
-- **`mcp-vol mcp` server:** Exposes 7 read-only, in-memory JSON analysis tools over stdio with no filesystem, subprocess, or network side effects.
-- **Tool-poisoning / prompt-injection hygiene (`VOL019`):** `mcp-vol` flags invisible zero-width/BiDi Unicode characters, hidden XML/HTML directives, and coercive routing overrides embedded in MCP tool descriptions, hard-capping `behavioral_transparency` to `1.0`.
+Security fixes go into the latest released minor version. Please upgrade to the newest release before reporting.
 
-## Reporting a Vulnerability
+| Version | Supported |
+|---|---|
+| latest `0.x` release | yes |
+| older releases | no |
 
-If you discover a security issue (for example, a parser panic/DoS on untrusted JSON schemas, source scanner hang, or transport bug in the stdio/HTTP client), please report it privately via GitHub Security Advisories on this repository rather than opening a public issue.
+## Reporting a vulnerability
+
+Please **do not open a public issue** for security problems. Report them privately through [GitHub Security Advisories](https://github.com/utkuvolkanuzunhan/MCP-vol/security/advisories/new) on this repository.
+
+Include the `mcp-vol` version, the command or API call, and the smallest input that reproduces the problem. Examples of what counts: a panic or hang on untrusted JSON schemas or source files, a way to make `--stdio` run something other than the given command, header or request smuggling in the `--http` client, or a path traversal in `fix --write` / `init`.
+
+This is a volunteer-maintained project. Reports are acknowledged on a best-effort basis, usually within a week, and fixes are coordinated with the reporter before disclosure.
+
+## Scope and threat model
+
+- **`mcp-vol` library (`crates/mcp-vol`):** local, deterministic, in-memory analysis of JSON and Rust structs, plus read-only source file traversal when the caller explicitly calls `scan_path`. It performs **no network I/O and no subprocess execution**.
+- **`mcp-vol` CLI:**
+  - `--stdio` spawns exactly the command line the caller provides to run the MCP `initialize` / `tools/list` handshake. Never pass untrusted command strings. A wall-clock deadline (`--timeout-secs`, default 15s) terminates unresponsive child processes.
+  - `--http` sends JSON-RPC requests only to the caller-supplied URL, with bounded read/write timeouts. Plain `http://` uses `std::net::TcpStream`; `https://` requires the opt-in `https` feature (pure-Rust `rustls` with bundled Mozilla roots, `--ca-cert` for a private CA). Custom `--header` values are checked for CR/LF injection, client-managed headers cannot be overridden, credentials embedded in URLs are rejected, and a warning is printed when an `Authorization` header would travel over plain `http://` to a non-loopback host. `--bearer-token-env` reads the token from an environment variable so it stays out of shell history.
+  - `scan` reads source files read-only. `fix` is read-only unless `--write` is passed. `init` only writes `.mcp-vol.json` (and `tests/mcp_vol_gate.rs` with `--rmcp`) in the requested directory.
+- **`mcp-vol mcp` server:** exposes 7 read-only, in-memory JSON analysis tools over stdio with no filesystem, subprocess, or network side effects.
+- **Tool poisoning and prompt injection (`VOL019`):** `mcp-vol` flags invisible zero-width / BiDi Unicode characters, hidden XML/HTML directives, and coercive routing instructions inside tool descriptions. It is a linter, not a sandbox: a clean report does not prove a server is safe to run.

@@ -1,0 +1,62 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1280px; height: 640px; }
+  body {
+    background: #0f1117;
+    background-image: radial-gradient(circle at 85% 10%, rgba(255,140,60,.18), transparent 45%),
+                      radial-gradient(circle at 10% 100%, rgba(90,140,255,.14), transparent 50%);
+    color: #e8e9ee;
+    font-family: "DejaVu Sans", "Liberation Sans", sans-serif;
+    padding: 72px 80px;
+    display: grid;
+    grid-template-columns: 1fr 440px;
+    gap: 44px;
+    align-items: center;
+  }
+  .kicker { font: 600 20px/1 "DejaVu Sans Mono", monospace; color: #ff9a52; letter-spacing: .04em; margin-bottom: 22px; }
+  h1 { font: 700 92px/1 "DejaVu Sans Mono", monospace; letter-spacing: -.03em; margin-bottom: 26px; }
+  .tag { font-size: 31px; line-height: 1.25; font-weight: 600; color: #f3f4f7; margin-bottom: 30px; }
+  ul { list-style: none; display: grid; gap: 12px; }
+  li { font-size: 22px; color: #b6bac6; display: flex; gap: 12px; align-items: baseline; }
+  li::before { content: ""; width: 9px; height: 9px; border-radius: 2px; background: #ff9a52; flex: none; transform: translateY(-2px); }
+  .term {
+    background: #1a1d26; border: 1px solid #2c3040; border-radius: 14px;
+    font: 17px/1.55 "DejaVu Sans Mono", monospace; padding: 20px 22px 24px;
+    box-shadow: 0 24px 60px rgba(0,0,0,.45);
+  }
+  .dots { display: flex; gap: 8px; margin-bottom: 16px; }
+  .dots i { width: 12px; height: 12px; border-radius: 50%; display: block; }
+  .p { color: #7f8597; }
+  .err { color: #ff6b6b; font-weight: 700; }
+  .ok { color: #5fd38d; font-weight: 700; }
+  .dim { color: #8d93a5; }
+  .code { color: #ffcf70; }
+  .foot { position: absolute; left: 80px; bottom: 40px; font: 18px "DejaVu Sans Mono", monospace; color: #6f7588; }
+</style></head>
+<body>
+  <div>
+    <div class="kicker">MODEL CONTEXT PROTOCOL</div>
+    <h1>mcp-vol</h1>
+    <div class="tag">A deterministic linter and CI gate<br>for MCP tool definitions</div>
+    <ul>
+      <li>24 rules for what makes agents pick the wrong tool</li>
+      <li>No LLM calls: same result on every run</li>
+      <li>Rust, TypeScript, Python, Go &middot; SARIF &middot; GitHub Action</li>
+    </ul>
+  </div>
+  <div class="term">
+    <div class="dots"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div>
+    <div><span class="p">$</span> mcp-vol scan ./src</div>
+    <div><span class="err">FAIL</span> <span class="dim">score 3.53/5.00</span></div>
+    <div><span class="err">ERROR</span> <span class="code">VOL002</span> search</div>
+    <div class="dim">&nbsp;&nbsp;description restates name</div>
+    <div><span class="err">ERROR</span> <span class="code">VOL009</span> delete_note</div>
+    <div class="dim">&nbsp;&nbsp;note_id has no description</div>
+    <div style="height:12px"></div>
+    <div><span class="p">$</span> mcp-vol check --stdio "..."</div>
+    <div><span class="ok">PASS</span> <span class="dim">score 5.00/5.00</span></div>
+  </div>
+  <div class="foot">github.com/utkuvolkanuzunhan/MCP-vol</div>
+</body></html>
