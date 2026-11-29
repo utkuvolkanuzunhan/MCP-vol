@@ -10,6 +10,10 @@ It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](https://www.rust-lang.org)
 
+<p align="center">
+  <img src="docs/demo/demo.gif" alt="mcp-vol scanning a Python FastMCP server: the scan fails with VOL002 and VOL009 errors and file:line locations, then a live stdio check of a clean server passes with 5.00/5.00" width="900">
+</p>
+
 - **Catches what makes agents pick the wrong tool:** 24 rules (`VOL001`–`VOL024`) for vague purpose, missing parameter docs, contradictory annotations, broken schemas, hidden Unicode, and token bloat.
 - **Works on any MCP server:** JSON catalogs, live `stdio` / Streamable HTTP servers, or a zero-build source scan of Rust (`rmcp`), TypeScript, Python and Go.
 - **Fits CI:** SARIF 2.1.0 with `file:line:column`, a drop-in GitHub Action, and RFC 6902 auto-fixes for mechanical defects.
@@ -289,8 +293,9 @@ cargo run --release -- ../../benchmarks/catalogs/filesystem.json ../../benchmark
 
 - AI Agent Index: [`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt) · [`context7.json`](context7.json) · [`skills/mcp-vol-audit/SKILL.md`](skills/mcp-vol-audit/SKILL.md)
 - MCP Registry name: `mcp-name: io.github.utkuvolkanuzunhan/mcp-vol`
-- See [`CONTRIBUTING.md`](CONTRIBUTING.md) for rule design guidelines and the PR checklist.
-- See [`SECURITY.md`](SECURITY.md) for the threat model and vulnerability reporting.
+- Found a false positive, or a defect `mcp-vol` missed? [Open an issue](https://github.com/utkuvolkanuzunhan/MCP-vol/issues/new/choose) with the smallest `tools/list` excerpt that shows it. New here? Look for [`good first issue`](https://github.com/utkuvolkanuzunhan/MCP-vol/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+- See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the development setup, rule design guidelines, and the PR checklist, and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) for community expectations.
+- See [`SECURITY.md`](SECURITY.md) for the threat model and private vulnerability reporting.
 - See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`benchmarks/NOTICE.md`](benchmarks/NOTICE.md) for upstream benchmark catalog attribution.
 
 ```bash
