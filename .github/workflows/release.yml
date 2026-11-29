@@ -98,10 +98,18 @@ jobs:
     needs: build-artifacts
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+
+      # One-click Claude Desktop install and Smithery's local-server listing.
+      # Repackages the binaries above (no rebuild); stdlib-only script.
+      # --allow-missing: one failed platform build must not block the whole Release.
+      - name: Build MCP Bundle (.mcpb)
+        run: python3 packaging/build_mcpb.py --version "${GITHUB_REF_NAME#v}" --artifacts artifacts --out artifacts/mcp-vol.mcpb --allow-missing
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
