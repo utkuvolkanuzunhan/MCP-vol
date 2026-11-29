@@ -872,6 +872,84 @@ def py_fetch(item_id: str):
 }
 
 #[test]
+fn static_source_scan_extracts_go_tools_skips_vendor_and_emits_sarif_locations() {
+    use mcp_vol::prelude::*;
+    use std::fs;
+
+    let tmp = std::env::temp_dir().join("mcp_vol_source_scan_go_test");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("vendor/github.com/acme/lib")).unwrap();
+
+    fs::write(
+        tmp.join("main.go"),
+        r#"package main
+
+func register(s *server.MCPServer) {
+	s.AddTool(mcp.NewTool("go_lookup",
+		mcp.WithDescription("Reads a user record from local storage and returns it as JSON."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
+		mcp.WithString("user_id", mcp.Required(), mcp.Description("User identifier.")),
+	), lookupHandler)
+
+	mcp.AddTool(server, &mcp.Tool{Name: "go_broken", Description: ""}, brokenHandler)
+}
+"#,
+    )
+    .unwrap();
+    // Vendored dependencies must never be attributed to the scanned server.
+    fs::write(
+        tmp.join("vendor/github.com/acme/lib/tools.go"),
+        r#"var t = mcp.NewTool("vendored_tool", mcp.WithDescription("Should be skipped."))"#,
+    )
+    .unwrap();
+
+    let scan = scan_path(&tmp).unwrap();
+    assert_eq!(scan.files_scanned, 1);
+    assert_eq!(scan.by_language.get("go"), Some(&2));
+    let names: Vec<&str> = scan.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["go_lookup", "go_broken"]);
+
+    let report = Auditor::default().audit(&scan.to_catalog());
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.tool == "go_lookup" && f.severity == Severity::Error),
+        "clean mcp-go tool must not raise errors: {:?}",
+        report.findings
+    );
+    let vol001 = report
+        .findings
+        .iter()
+        .find(|f| f.code == "VOL001" && f.tool == "go_broken")
+        .expect("VOL001 expected on empty-description go-sdk tool");
+    let loc = vol001
+        .source_location
+        .as_ref()
+        .expect("source_location propagated");
+    assert_eq!((loc.file.as_str(), loc.line), ("main.go", 13));
+
+    #[cfg(feature = "sarif")]
+    {
+        let sarif: Value = serde_json::from_str(&report.to_sarif_json().unwrap()).unwrap();
+        let res = sarif["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["ruleId"] == "VOL001")
+            .expect("VOL001 in SARIF");
+        let phys = &res["locations"][0]["physicalLocation"];
+        assert_eq!(phys["artifactLocation"]["uri"], "main.go");
+        assert_eq!(phys["region"]["startLine"], 13);
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn adversarial_stress_deep_nesting_cyclic_refs_giant_text_and_wire_fingerprint_stability() {
     // 1) Depth-64 deeply nested schema must not stack-overflow
     let mut nested = json!({"type": "string", "description": "Deep leaf."});

@@ -1,6 +1,6 @@
 # mcp-vol
 
-> Zero-LLM, deterministic Rust library, CLI, and 7-tool stdio MCP server for auditing MCP tool definitions (`VOL001`–`VOL024`), zero-build static source scanning (Rust `rmcp`, TypeScript SDK/Zod, Python FastMCP) with SARIF `physicalLocation`, multi-server stack composition (`compose`), mechanical RFC 6902 auto-repair, LLM prompt-token/USD cost & prompt-cache drift diffing, and pre-indexed 39.6 µs/query `Bm25Index` + explainability + NDCG@k routing evaluation. Works natively with `rmcp` v3.12 (`features = ["rmcp"]`), live stdio, or local Streamable HTTP MCP servers.
+> Zero-LLM, deterministic Rust library, CLI, and 7-tool stdio MCP server for auditing MCP tool definitions (`VOL001`–`VOL024`), zero-build static source scanning (Rust `rmcp`, TypeScript SDK/Zod, Python FastMCP, Go `mcp-go` / go-sdk) with SARIF `physicalLocation`, multi-server stack composition (`compose`), mechanical RFC 6902 auto-repair, LLM prompt-token/USD cost & prompt-cache drift diffing, and pre-indexed 39.6 µs/query `Bm25Index` + explainability + NDCG@k routing evaluation. Works natively with `rmcp` v3.12 (`features = ["rmcp"]`), live stdio, or local Streamable HTTP MCP servers.
 
 ## Quickstart for AI Coding Agents
 
@@ -8,7 +8,7 @@
 - **One-line import:** `use mcp_vol::prelude::*;`
 - **One-line JSON audit:** `let report = mcp_vol::audit_json(tools_json)?;`
 - **One-line `rmcp` test gate:** `mcp_vol::assert_rmcp_tools_clean(&tools);`
-- **Zero-build static scan (Rust/TS/Python + SARIF `file:line:column`):** `mcp-vol scan ./src --format sarif`
+- **Zero-build static scan (Rust/TS/Python/Go + SARIF `file:line:column`):** `mcp-vol scan ./src --format sarif`
 - **CLI audit (token-saving compact JSON, stdio or local HTTP):** `mcp-vol check --stdio "<cmd>" --compact --max-findings 20` or `mcp-vol check --http http://127.0.0.1:8080/mcp --compact`
 - **Multi-server stack composition:** `mcp-vol compose --server github=github.json --server gitlab=gitlab.json --fail-on-duplicates` or `mcp-vol compose --mcp-config ~/.cursor/mcp.json`
 - **Deterministic mechanical auto-fix (RFC 6902):** `mcp-vol fix tools.json --min-confidence medium --write`
@@ -32,7 +32,7 @@
 
 - [Basic Audit Example](crates/mcp-vol/examples/basic_audit.rs): Minimal Rust catalog audit and RFC 6902 patch generation.
 - [Multi-Server Compose & Explain Example](crates/mcp-vol/examples/multi_server_compose.rs): Multi-server federation (`compose_catalogs`), `Bm25Index`, `explain_query`, and `compare_rankers`.
-- [Static Source Scan Example](crates/mcp-vol/examples/static_source_scan.rs): Zero-build Rust/TS/Python scanning with SARIF 2.1.0 `physicalLocation`.
+- [Static Source Scan Example](crates/mcp-vol/examples/static_source_scan.rs): Zero-build Rust/TS/Python/Go scanning with SARIF 2.1.0 `physicalLocation`.
 - [1,000-Tool BM25 Scale Benchmark](crates/mcp-vol/examples/bm25_scale_bench.rs): Reproducible 39.6 µs/query (495.6× speedup) `Bm25Index` release benchmark.
 - [Selection Evaluation Example](crates/mcp-vol/examples/selection_eval.rs): Benchmarking `Bm25Ranker`, `TfIdfRanker`, and `HybridRanker` on query suites.
 - [rmcp CI Gate Example](crates/mcp-vol/examples/rmcp_ci_gate.rs): Integrating `mcp-vol` directly with `rmcp::model::Tool`.

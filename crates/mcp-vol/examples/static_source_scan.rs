@@ -1,5 +1,5 @@
 //! Demonstrates zero-build static source scanning across Rust (`rmcp`),
-//! TypeScript (`@modelcontextprotocol/sdk`), and Python (`FastMCP`) source files,
+//! TypeScript (`@modelcontextprotocol/sdk`), Python (`FastMCP`), and Go (`mcp-go` / go-sdk) source files,
 //! emitting SARIF 2.1.0 with exact `file:line:column` `physicalLocation`s.
 use mcp_vol::prelude::*;
 
@@ -28,6 +28,14 @@ def list_deployments(env: str):
     return []
 "#;
 
+    let go_src = r#"package main
+
+var restartTool = mcp.NewTool("restart_service",
+	mcp.WithDescription("Restarts a systemd service on the target host and returns its new status."),
+	mcp.WithString("service", mcp.Required(), mcp.Description("Unit name, e.g. nginx.service.")),
+)
+"#;
+
     let mut tools = Vec::new();
     tools.extend(scan_source_str(
         "src/billing.rs",
@@ -44,12 +52,13 @@ def list_deployments(env: str):
         py_src,
         SourceLanguage::Python,
     ));
+    tools.extend(scan_source_str("cmd/ops.go", go_src, SourceLanguage::Go));
 
     let catalog = Catalog::new(tools);
     assert_eq!(
         catalog.len(),
-        3,
-        "expected 3 extracted tools (Rust + TS + Python)"
+        4,
+        "expected 4 extracted tools (Rust + TS + Python + Go)"
     );
     let report = Auditor::default().audit(&catalog);
     println!("{}", report.to_text());

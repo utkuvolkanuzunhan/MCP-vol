@@ -1,6 +1,6 @@
 ---
 name: mcp-vol-audit
-description: Deterministically audit MCP tool definitions (24 rules VOL001-VOL024), statically scan Rust/TypeScript/Python MCP source code with SARIF file:line locations, audit multi-server compositions, auto-apply RFC 6902 patches, and benchmark BM25/hybrid routing using mcp-vol (zero LLM calls). Use whenever authoring, reviewing, composing, or refactoring an MCP server in Rust (rmcp), TypeScript, Python, or Go.
+description: Deterministically audit MCP tool definitions (24 rules VOL001-VOL024), statically scan Rust/TypeScript/Python/Go MCP source code with SARIF file:line locations, audit multi-server compositions, auto-apply RFC 6902 patches, and benchmark BM25/hybrid routing using mcp-vol (zero LLM calls). Use whenever authoring, reviewing, composing, or refactoring an MCP server in Rust (rmcp), TypeScript, Python, or Go.
 ---
 
 # MCP Tool Selection Audit (`mcp-vol`)
@@ -9,7 +9,7 @@ Use `mcp-vol` (`cargo binstall mcp-vol-cli` or `cargo install mcp-vol-cli`) to c
 
 ## Workflow
 
-1. **Zero-build static scan (Rust `rmcp`, TypeScript SDK/Zod, Python FastMCP) or live inspection:**
+1. **Zero-build static scan (Rust `rmcp`, TypeScript SDK/Zod, Python FastMCP, Go `mcp-go` / go-sdk) or live inspection:**
    ```bash
    # Static scan directly on source code (emits exact file:line:column locations & SARIF 2.1.0)
    mcp-vol scan ./src --format json --compact --max-findings 20 --fail-on error

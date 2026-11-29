@@ -1,6 +1,6 @@
 [package]
 name = "mcp-vol"
-description = "Zero-LLM, deterministic MCP tool linter (24 rules), static Rust/TS/Python scanner, multi-server composer, RFC 6902 patcher, and pre-indexed BM25 eval harness for rmcp and AI agents."
+description = "Zero-LLM, deterministic MCP tool linter (24 rules), static Rust/TS/Python/Go scanner, multi-server composer, RFC 6902 patcher, and pre-indexed BM25 eval harness for rmcp and AI agents."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
