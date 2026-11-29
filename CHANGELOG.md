@@ -59,6 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`mcp-vol mcp` protocol conformance:** `initialize` negotiates the protocol version (echoes a supported one, otherwise answers with `2025-11-25`) instead of echoing any string; JSON-RPC batches get a `-32600` error instead of no response; unknown tool names are a `-32602` protocol error.
 - **MSRV claim:** the README badge and `rust-version` said Rust 1.82 for everything, but the CLI does not build below 1.85 (clap 4.6 uses edition 2024) and the `rmcp` feature needs 1.88. `mcp-vol-cli` now declares `rust-version = "1.85"` and the docs state all three minimums (each verified with that toolchain).
 - `SECURITY.md` now covers `https`, auth headers, the response cap, and the fact that `compose --mcp-config` launches every command in the given config.
+- **Closed stdout pipe:** `mcp-vol check big.json --format text | head -n 2` panicked with "Broken pipe" once the output passed the pipe buffer. The CLI now exits quietly with status 141 (as if killed by `SIGPIPE`).
 - `--http` refuses responses larger than 64 MiB instead of buffering without limit.
 - `VOL006` fix hints name the wire fields (`annotations.readOnlyHint`, `destructiveHint`) instead of Rust-only `Some(...)` syntax, so they read correctly for TypeScript, Python, and Go servers.
 
