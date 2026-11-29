@@ -157,6 +157,9 @@ mcp-vol diff baseline.json current.json --fail-on-regression --format markdown
 
 # Self-audit mcp-vol's own 7-tool MCP server (scores 5.00/5.00 Tier A)
 mcp-vol check --stdio "mcp-vol mcp" --fail-on info --format text
+
+# Print a README badge for the score (see "Show the Score in Your README" below)
+mcp-vol badge --scan ./src
 ```
 
 Place a `.mcp-vol.json` in your repository root (see [`examples/mcp-vol.json`](examples/mcp-vol.json)) to persist thresholds, disabled rules, and token pricing automatically.
@@ -246,6 +249,23 @@ Exposed MCP tools (7 read-only, deterministic, zero-network tools with full `out
 - `compose_mcp_catalogs` — Multi-server token/USD share, cross-server duplicates/overlaps, `<server>_` namespace simulation & deferral recommendations
 - `benchmark_tool_routing` — Pre-indexed `bm25`, `tfidf`, or `hybrid` RRF routing accuracy, NDCG@k & confusion pairs
 - `get_vol_rule_catalog` — Static metadata for all 24 rules
+
+### 5. Show the Score in Your README (Optional Badge)
+
+`mcp-vol badge` prints a badge for the same sources as `check`, plus `--scan <path>` or `--report report.json` (an existing `check --format json` report). It only formats text: nothing is sent anywhere.
+
+```bash
+mcp-vol badge --scan ./src
+# [![mcp-vol: 4.78/5 (A)](https://img.shields.io/badge/mcp--vol-4.78%2F5%20%28A%29-brightgreen)](https://github.com/utkuvolkanuzunhan/MCP-vol)
+```
+
+Paste the printed line into your README. Other formats:
+
+- `--format svg > docs/mcp-vol.svg` writes a self-contained SVG, for READMEs that should not load images from shields.io.
+- `--format json > docs/mcp-vol.json` writes a [shields.io endpoint](https://shields.io/badges/endpoint-badge) document, so a CI job can refresh the score and the badge follows `https://img.shields.io/endpoint?url=<raw URL of the file>`.
+- `--label` changes the left-hand text and `--link` the link target (for example your own CI run).
+
+Using the badge in a public project? You can add it to [`USED_BY.md`](USED_BY.md) with a pull request. Entirely optional.
 
 ---
 
