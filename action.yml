@@ -41,6 +41,18 @@ inputs:
     description: "mcp-vol-cli crate version to install (empty installs latest)."
     required: false
     default: ""
+  comment:
+    description: "Opt-in: post the report as a single pull request comment, updated in place on later pushes (`true` or `false`). Needs `permissions: pull-requests: write`; skipped with a notice on forks and non-PR events. Never fails the step."
+    required: false
+    default: "false"
+  footer:
+    description: "Add a small `Checked by mcp-vol` line under the PR comment. Set to `false` to leave it out."
+    required: false
+    default: "true"
+  github-token:
+    description: "Token used for the PR comment (only read when `comment: true`)."
+    required: false
+    default: ${{ github.token }}
 
 runs:
   using: "composite"
@@ -105,42 +117,88 @@ runs:
 
     - name: Run mcp-vol audit
       shell: bash
+      env:
+        MCP_VOL_COMMENT: ${{ inputs.comment }}
+        MCP_VOL_FOOTER: ${{ inputs.footer }}
+        MCP_VOL_PR_NUMBER: ${{ github.event.pull_request.number }}
+        GH_TOKEN: ${{ inputs.github-token }}
       run: |
         if [ -n "${{ inputs.scan }}" ]; then
-          ARGS=(scan "${{ inputs.scan }}" --format "${{ inputs.format }}" --fail-on "${{ inputs.fail-on }}")
-          if [ -n "${{ inputs.sarif-output }}" ]; then
-            mcp-vol scan "${{ inputs.scan }}" --format sarif --fail-on none > "${{ inputs.sarif-output }}"
-          fi
+          SRC_ARGS=(scan "${{ inputs.scan }}")
         else
-          ARGS=(check --format "${{ inputs.format }}" --fail-on "${{ inputs.fail-on }}" --timeout-secs "${{ inputs.timeout-secs }}")
+          SRC_ARGS=(check --timeout-secs "${{ inputs.timeout-secs }}")
           if [ -n "${{ inputs.stdio }}" ]; then
-            ARGS+=(--stdio "${{ inputs.stdio }}")
+            SRC_ARGS+=(--stdio "${{ inputs.stdio }}")
           elif [ -n "${{ inputs.http }}" ]; then
-            ARGS+=(--http "${{ inputs.http }}")
+            SRC_ARGS+=(--http "${{ inputs.http }}")
           elif [ -n "${{ inputs.file }}" ]; then
-            ARGS+=("${{ inputs.file }}")
+            SRC_ARGS+=("${{ inputs.file }}")
           else
-            echo "::error::Provide one of `scan`, `file`, `stdio`, or `http` input to mcp-vol action."
+            echo "::error::Provide one of \`scan\`, \`file\`, \`stdio\`, or \`http\` input to mcp-vol action."
             exit 2
-          fi
-
-          if [ -n "${{ inputs.sarif-output }}" ]; then
-            SARIF_ARGS=(check --format sarif --fail-on none --timeout-secs "${{ inputs.timeout-secs }}")
-            if [ -n "${{ inputs.stdio }}" ]; then
-              SARIF_ARGS+=(--stdio "${{ inputs.stdio }}")
-            elif [ -n "${{ inputs.http }}" ]; then
-              SARIF_ARGS+=(--http "${{ inputs.http }}")
-            else
-              SARIF_ARGS+=("${{ inputs.file }}")
-            fi
-            mcp-vol "${SARIF_ARGS[@]}" > "${{ inputs.sarif-output }}"
           fi
         fi
 
-        OUTPUT="$(mcp-vol "${ARGS[@]}")"
-        STATUS=$?
+        if [ -n "${{ inputs.sarif-output }}" ]; then
+          mcp-vol "${SRC_ARGS[@]}" --format sarif --fail-on none > "${{ inputs.sarif-output }}"
+        fi
+
+        STATUS=0
+        OUTPUT="$(mcp-vol "${SRC_ARGS[@]}" --format "${{ inputs.format }}" --fail-on "${{ inputs.fail-on }}")" || STATUS=$?
         echo "$OUTPUT"
         if [ "${{ inputs.format }}" = "markdown" ] && [ -n "$GITHUB_STEP_SUMMARY" ]; then
           echo "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
         fi
+
+        # Opt-in pull request comment (`comment: true`). One comment per pull request, updated
+        # in place on later pushes. Never changes the step result: problems become a notice.
+        if [ "$MCP_VOL_COMMENT" = "true" ]; then
+          post_comment() {
+            if [ -z "$MCP_VOL_PR_NUMBER" ]; then
+              echo "::notice::mcp-vol: \`comment: true\` only applies to pull_request events; no comment posted."
+              return 0
+            fi
+            if ! command -v jq >/dev/null 2>&1; then
+              echo "::notice::mcp-vol: jq is not installed on this runner; no comment posted."
+              return 0
+            fi
+            local report marker body api comment_id page ids
+            if [ "${{ inputs.format }}" = "markdown" ]; then
+              report="$OUTPUT"
+            else
+              report="$(mcp-vol "${SRC_ARGS[@]}" --format markdown --fail-on "${{ inputs.fail-on }}" 2>/dev/null)" || [ $? -eq 1 ] || return 1
+            fi
+            marker="<!-- mcp-vol-pr-comment -->"
+            if [ "${#report}" -gt 60000 ]; then
+              report="${report:0:60000}"$'\n\n'"_Report truncated. The full report is in the job summary._"
+            fi
+            body="$marker"$'\n'"$report"
+            if [ "$MCP_VOL_FOOTER" != "false" ]; then
+              body+=$'\n\n'"<sub>Checked by [mcp-vol](https://github.com/utkuvolkanuzunhan/MCP-vol)</sub>"
+            fi
+            api="${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}"
+            comment_id=""
+            for page in 1 2 3 4 5 6 7 8 9 10; do
+              ids="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "$api/issues/$MCP_VOL_PR_NUMBER/comments?per_page=100&page=$page")" || return 1
+              comment_id="$(printf '%s' "$ids" | jq -r --arg m "$marker" '[.[] | select(.body | startswith($m))][0].id // empty')"
+              if [ -n "$comment_id" ] || [ "$(printf '%s' "$ids" | jq 'length')" -lt 100 ]; then
+                break
+              fi
+            done
+            if [ -n "$comment_id" ]; then
+              jq -n --arg body "$body" '{body: $body}' | curl -fsSL -o /dev/null -X PATCH \
+                -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "$api/issues/comments/$comment_id" --data-binary @- || return 1
+            else
+              jq -n --arg body "$body" '{body: $body}' | curl -fsSL -o /dev/null -X POST \
+                -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "$api/issues/$MCP_VOL_PR_NUMBER/comments" --data-binary @- || return 1
+            fi
+          }
+          if ! post_comment; then
+            echo "::notice::mcp-vol: could not post the pull request comment. The workflow needs \`permissions: pull-requests: write\`; pull requests from forks only get a read-only token. The audit result above is unaffected."
+          fi
+        fi
+
         exit $STATUS

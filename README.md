@@ -177,6 +177,20 @@ Downloads the prebuilt release binary in ~1 second (works natively in TypeScript
     sarif-output: mcp-vol.sarif
 ```
 
+**Optional pull request comment:** off by default. With `comment: true` the action posts the report as one comment per pull request and edits that same comment on later pushes, so it never adds a new comment per run. A small `Checked by mcp-vol` line sits under it; `footer: false` removes it. The job needs `permissions: pull-requests: write`. On forks (read-only token) and non-PR events the comment is skipped with a notice, and the comment never changes the step result.
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+steps:
+  - uses: utkuvolkanuzunhan/MCP-vol@v0.2.0
+    with:
+      scan: "./src"
+      comment: true
+      footer: false   # optional
+```
+
 **Remote / authenticated servers:** prebuilt binaries (npm, PyPI, GitHub Releases / `cargo binstall`), the GitHub Action and the Docker image include `https://` support. From source it is an opt-in build feature (pure-Rust `rustls`; the default `cargo install` build stays dependency-free):
 
 ```bash
