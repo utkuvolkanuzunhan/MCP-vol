@@ -8,6 +8,9 @@ use serde_json::{json, Map, Value};
 use crate::error::Result;
 use crate::model::{Catalog, SourceLocation, ToolHints, ToolSpec, SCHEMA_VERSION};
 
+mod js;
+mod py;
+
 /// Source language supported by [`scan_source_str`] and [`scan_path`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -93,10 +96,20 @@ pub fn scan_path(path: &Path) -> Result<SourceScanReport> {
     let mut by_language: BTreeMap<String, usize> = BTreeMap::new();
     let mut files_scanned = 0usize;
 
-    for (file_path, lang) in files {
-        let Ok(content) = fs::read_to_string(&file_path) else {
-            continue;
-        };
+    let sources: Vec<(std::path::PathBuf, SourceLanguage, String)> = files
+        .into_iter()
+        .filter_map(|(p, lang)| fs::read_to_string(&p).ok().map(|c| (p, lang, c)))
+        .collect();
+    // TypeScript tools often build schemas from helpers exported by sibling files
+    // (`import { SEARCH_TYPES } from "./searchType.js"`): make those bindings visible.
+    let mut ts_exports = js::Symbols::default();
+    for (_, lang, content) in &sources {
+        if *lang == SourceLanguage::TypeScript {
+            ts_exports.merge_global(&js::collect_file_symbols(content));
+        }
+    }
+
+    for (file_path, lang, content) in sources {
         files_scanned += 1;
         let display_path = file_path
             .strip_prefix(path)
@@ -106,7 +119,11 @@ pub fn scan_path(path: &Path) -> Result<SourceScanReport> {
             .to_string_lossy()
             .replace('\\', "/");
 
-        let extracted = scan_source_str(&display_path, &content, lang);
+        let extracted = if lang == SourceLanguage::TypeScript {
+            js::scan(&display_path, &content, &ts_exports)
+        } else {
+            scan_source_str(&display_path, &content, lang)
+        };
         if !extracted.is_empty() {
             *by_language.entry(lang.as_str().to_string()).or_insert(0) += extracted.len();
             tools.extend(extracted);
@@ -552,167 +569,7 @@ fn parse_rust_fn_header(from_fn: &str) -> Option<(String, String)> {
 // ---------------------------------------------------------------------------
 
 fn scan_typescript(file_path: &str, src: &str) -> Vec<ToolSpec> {
-    let mut tools = Vec::new();
-
-    // Pattern A & B: `.registerTool("name", { ... })` and `.tool("name", ...)`
-    for method in [".registerTool(", ".tool("] {
-        let mut search_from = 0usize;
-        while let Some(rel) = src[search_from..].find(method) {
-            let pos = search_from + rel;
-            let open_paren = pos + method.len() - 1;
-            let Some(close_paren) = find_balanced(src, open_paren, b'(', b')') else {
-                break;
-            };
-            let args_raw = &src[open_paren + 1..close_paren];
-            let args = split_top_level_args(args_raw);
-            if let Some(name) = args.first().and_then(|a| parse_quoted_string(a.trim())) {
-                let loc = byte_to_location(file_path, src, pos);
-                if method == ".registerTool(" {
-                    let cfg = args.get(1).map(|s| s.trim()).unwrap_or("");
-                    let desc = extract_js_string_prop(cfg, "description");
-                    let title = extract_js_string_prop(cfg, "title");
-                    let schema = extract_ts_input_schema(cfg);
-                    let annotations = extract_js_annotations(cfg);
-                    let mut spec = ToolSpec::new(name, desc, schema).with_source_location(loc);
-                    if let Some(t) = title {
-                        spec = spec.with_title(t);
-                    }
-                    if let Some(ann) = annotations {
-                        spec = spec.with_annotations(ann);
-                    }
-                    tools.push(spec);
-                } else {
-                    // `.tool("name", "desc", { zodProps }, handler)` or `.tool("name", { zodProps }, handler)`
-                    let second = args.get(1).map(|s| s.trim()).unwrap_or("");
-                    let (desc, schema_arg) = if let Some(d) = parse_quoted_string(second) {
-                        (Some(d), args.get(2).map(|s| s.trim()).unwrap_or(""))
-                    } else {
-                        (None, second)
-                    };
-                    let schema = parse_zod_object_schema(schema_arg);
-                    tools.push(ToolSpec::new(name, desc, schema).with_source_location(loc));
-                }
-            }
-            search_from = close_paren + 1;
-        }
-    }
-
-    tools
-}
-
-fn extract_ts_input_schema(cfg_obj: &str) -> Map<String, Value> {
-    if let Some(idx) = cfg_obj.find("inputSchema") {
-        let rest = &cfg_obj[idx + "inputSchema".len()..];
-        if let Some(brace_rel) = rest.find('{') {
-            let start = idx + "inputSchema".len() + brace_rel;
-            if let Some(end) = find_balanced(cfg_obj, start, b'{', b'}') {
-                let inner = &cfg_obj[start..=end];
-                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(inner) {
-                    return map;
-                }
-                return parse_zod_object_schema(inner);
-            }
-        }
-    }
-    empty_object_schema()
-}
-
-fn parse_zod_object_schema(expr: &str) -> Map<String, Value> {
-    let trimmed = expr.trim();
-    let Some(open) = trimmed.find('{') else {
-        return empty_object_schema();
-    };
-    let Some(close) = find_balanced(trimmed, open, b'{', b'}') else {
-        return empty_object_schema();
-    };
-    let body = &trimmed[open + 1..close];
-    let entries = split_top_level_args(body);
-    let mut props = Map::new();
-    let mut required = Vec::new();
-
-    for entry in entries {
-        let Some((lhs, rhs)) = entry.split_once(':') else {
-            continue;
-        };
-        let prop_name = lhs.trim().trim_matches(|c| c == '"' || c == '\'');
-        if prop_name.is_empty()
-            || !prop_name
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-        {
-            continue;
-        }
-        let val = rhs.trim();
-        let json_ty = if val.contains("z.number(") {
-            if val.contains(".int(") {
-                "integer"
-            } else {
-                "number"
-            }
-        } else if val.contains("z.boolean(") {
-            "boolean"
-        } else if val.contains("z.array(") {
-            "array"
-        } else if val.contains("z.object(") {
-            "object"
-        } else {
-            "string"
-        };
-
-        let mut p = Map::new();
-        p.insert("type".into(), json!(json_ty));
-        if let Some(desc) = extract_call_first_string(val, ".describe(") {
-            p.insert("description".into(), json!(desc));
-        }
-        if let Some(enum_vals) = extract_zod_enum(val) {
-            p.insert("enum".into(), Value::Array(enum_vals));
-        }
-        props.insert(prop_name.to_string(), Value::Object(p));
-        if !val.contains(".optional(") && !val.contains(".default(") {
-            required.push(Value::String(prop_name.to_string()));
-        }
-    }
-
-    let mut root = empty_object_schema();
-    if !props.is_empty() {
-        root.insert("properties".into(), Value::Object(props));
-    }
-    if !required.is_empty() {
-        root.insert("required".into(), Value::Array(required));
-    }
-    root
-}
-
-fn extract_zod_enum(expr: &str) -> Option<Vec<Value>> {
-    let idx = expr.find("z.enum(")?;
-    let rest = &expr[idx + "z.enum(".len()..];
-    let open = rest.find('[')?;
-    let close = find_balanced(rest, open, b'[', b']')?;
-    let items = split_top_level_args(&rest[open + 1..close]);
-    let vals: Vec<Value> = items
-        .into_iter()
-        .filter_map(|i| parse_quoted_string(i.trim()).map(Value::String))
-        .collect();
-    if vals.is_empty() {
-        None
-    } else {
-        Some(vals)
-    }
-}
-
-fn extract_js_annotations(cfg: &str) -> Option<ToolHints> {
-    let hints = ToolHints {
-        title: None,
-        read_only_hint: extract_js_bool_prop(cfg, "readOnlyHint"),
-        destructive_hint: extract_js_bool_prop(cfg, "destructiveHint"),
-        idempotent_hint: extract_js_bool_prop(cfg, "idempotentHint"),
-        open_world_hint: extract_js_bool_prop(cfg, "openWorldHint"),
-    };
-    if hints.has_any_behavior_hint() {
-        Some(hints)
-    } else {
-        None
-    }
+    js::scan(file_path, src, &js::Symbols::default())
 }
 
 // ---------------------------------------------------------------------------
@@ -720,228 +577,7 @@ fn extract_js_annotations(cfg: &str) -> Option<ToolHints> {
 // ---------------------------------------------------------------------------
 
 fn scan_python(file_path: &str, src: &str) -> Vec<ToolSpec> {
-    let mut tools = Vec::new();
-    let lines: Vec<&str> = src.lines().collect();
-    let mut idx = 0usize;
-
-    while idx < lines.len() {
-        let trimmed = lines[idx].trim();
-        let is_tool_dec =
-            trimmed.starts_with('@') && (trimmed.contains(".tool(") || trimmed.ends_with(".tool"));
-        if !is_tool_dec {
-            idx += 1;
-            continue;
-        }
-
-        let dec_line_1based = idx + 1;
-        let dec_col_1based = lines[idx].find('@').map(|c| c + 1).unwrap_or(1);
-
-        // Collect full decorator expression (may span multiple lines).
-        let mut dec_buf = trimmed.to_string();
-        let mut cursor = idx;
-        while dec_buf.matches('(').count() > dec_buf.matches(')').count()
-            && cursor + 1 < lines.len()
-        {
-            cursor += 1;
-            dec_buf.push(' ');
-            dec_buf.push_str(lines[cursor].trim());
-        }
-
-        // Find following `def ` or `async def `.
-        let mut fn_idx = cursor + 1;
-        while fn_idx < lines.len()
-            && (lines[fn_idx].trim().is_empty() || lines[fn_idx].trim().starts_with('@'))
-        {
-            fn_idx += 1;
-        }
-        if fn_idx >= lines.len() {
-            break;
-        }
-        let fn_line = lines[fn_idx].trim();
-        let after_def = fn_line
-            .strip_prefix("async def ")
-            .or_else(|| fn_line.strip_prefix("def "));
-        let Some(after_def) = after_def else {
-            idx = fn_idx + 1;
-            continue;
-        };
-
-        let fn_name: String = after_def
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        if fn_name.is_empty() {
-            idx = fn_idx + 1;
-            continue;
-        }
-
-        // Collect complete parameter signature across lines until matching `)`.
-        let mut sig_buf = after_def.to_string();
-        let mut sig_end_idx = fn_idx;
-        while sig_buf.matches('(').count() > sig_buf.matches(')').count()
-            && sig_end_idx + 1 < lines.len()
-        {
-            sig_end_idx += 1;
-            sig_buf.push(' ');
-            sig_buf.push_str(lines[sig_end_idx].trim());
-        }
-        let params_inner = sig_buf
-            .find('(')
-            .and_then(|o| find_balanced(&sig_buf, o, b'(', b')').map(|c| &sig_buf[o + 1..c]))
-            .unwrap_or("");
-
-        // Extract Python triple-quoted docstring on first body statement.
-        let docstring = extract_python_docstring(&lines, sig_end_idx + 1);
-
-        let dec_args = dec_buf
-            .find('(')
-            .and_then(|o| dec_buf.rfind(')').map(|c| &dec_buf[o + 1..c]))
-            .unwrap_or("");
-        let name = extract_kv_string(dec_args, "name").unwrap_or(fn_name);
-        let desc = extract_kv_string(dec_args, "description").or(docstring);
-        let input_schema = parse_python_params_schema(params_inner);
-
-        let mut spec =
-            ToolSpec::new(name, desc, input_schema).with_source_location(SourceLocation {
-                file: file_path.to_string(),
-                line: dec_line_1based,
-                column: dec_col_1based,
-            });
-        if let Some(ann) = extract_python_annotations(dec_args) {
-            spec = spec.with_annotations(ann);
-        }
-        tools.push(spec);
-        idx = sig_end_idx + 1;
-    }
-
-    tools
-}
-
-fn extract_python_docstring(lines: &[&str], start_idx: usize) -> Option<String> {
-    let mut i = start_idx;
-    while i < lines.len() && lines[i].trim().is_empty() {
-        i += 1;
-    }
-    let first = lines.get(i)?.trim();
-    let quote = if first.starts_with("\"\"\"") {
-        "\"\"\""
-    } else if first.starts_with("'''") {
-        "'''"
-    } else {
-        return None;
-    };
-    let rest = &first[3..];
-    if let Some(end) = rest.find(quote) {
-        let s = rest[..end].trim();
-        return if s.is_empty() {
-            None
-        } else {
-            Some(s.to_string())
-        };
-    }
-    let mut collected = Vec::new();
-    if !rest.trim().is_empty() {
-        collected.push(rest.trim().to_string());
-    }
-    i += 1;
-    while i < lines.len() {
-        let l = lines[i].trim();
-        if let Some(end) = l.find(quote) {
-            let tail = l[..end].trim();
-            if !tail.is_empty() {
-                collected.push(tail.to_string());
-            }
-            break;
-        }
-        if !l.is_empty() {
-            collected.push(l.to_string());
-        }
-        i += 1;
-    }
-    let joined = collected.join(" ");
-    if joined.is_empty() {
-        None
-    } else {
-        Some(joined)
-    }
-}
-
-fn parse_python_params_schema(params_inner: &str) -> Map<String, Value> {
-    let mut props = Map::new();
-    let mut required = Vec::new();
-
-    for raw in split_top_level_args(params_inner) {
-        let param = raw.trim();
-        if param.is_empty() || param == "*" || param == "/" || param.starts_with('*') {
-            continue;
-        }
-        let (decl, default_rhs) = split_top_level_eq(param);
-        let (name_raw, type_raw) = decl
-            .split_once(':')
-            .map(|(n, t)| (n.trim(), t.trim()))
-            .unwrap_or((decl.trim(), ""));
-        if matches!(name_raw, "self" | "cls" | "ctx" | "context") || type_raw.contains("Context") {
-            continue;
-        }
-
-        let is_optional = default_rhs.is_some()
-            || type_raw.contains("Optional[")
-            || type_raw.contains("| None")
-            || type_raw.contains("None |");
-        let json_ty = if type_raw.contains("int") {
-            "integer"
-        } else if type_raw.contains("float") {
-            "number"
-        } else if type_raw.contains("bool") {
-            "boolean"
-        } else if type_raw.contains("list") || type_raw.contains("List") {
-            "array"
-        } else if type_raw.contains("dict") || type_raw.contains("Dict") {
-            "object"
-        } else {
-            "string"
-        };
-
-        let mut p = Map::new();
-        p.insert("type".into(), json!(json_ty));
-        let desc = extract_kv_string(type_raw, "description")
-            .or_else(|| default_rhs.and_then(|d| extract_kv_string(d, "description")));
-        if let Some(d) = desc {
-            p.insert("description".into(), json!(d));
-        }
-        props.insert(name_raw.to_string(), Value::Object(p));
-        if !is_optional {
-            required.push(Value::String(name_raw.to_string()));
-        }
-    }
-
-    let mut root = empty_object_schema();
-    if !props.is_empty() {
-        root.insert("properties".into(), Value::Object(props));
-    }
-    if !required.is_empty() {
-        root.insert("required".into(), Value::Array(required));
-    }
-    root
-}
-
-fn extract_python_annotations(dec_args: &str) -> Option<ToolHints> {
-    let hints = ToolHints {
-        title: None,
-        read_only_hint: extract_py_bool(dec_args, "readOnlyHint")
-            .or_else(|| extract_py_bool(dec_args, "read_only_hint")),
-        destructive_hint: extract_py_bool(dec_args, "destructiveHint")
-            .or_else(|| extract_py_bool(dec_args, "destructive_hint")),
-        idempotent_hint: extract_py_bool(dec_args, "idempotentHint")
-            .or_else(|| extract_py_bool(dec_args, "idempotent_hint")),
-        open_world_hint: extract_py_bool(dec_args, "openWorldHint")
-            .or_else(|| extract_py_bool(dec_args, "open_world_hint")),
-    };
-    if hints.has_any_behavior_hint() {
-        Some(hints)
-    } else {
-        None
-    }
+    py::scan(file_path, src)
 }
 
 fn extract_py_bool(text: &str, key: &str) -> Option<bool> {
@@ -2229,36 +1865,6 @@ fn split_top_level_args(s: &str) -> Vec<&str> {
     out
 }
 
-fn split_top_level_eq(s: &str) -> (&str, Option<&str>) {
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut in_quote: Option<u8> = None;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => in_quote = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b'=' if depth == 0 => return (&s[..i], Some(s[i + 1..].trim())),
-            _ => {}
-        }
-        i += 1;
-    }
-    (s, None)
-}
-
 fn parse_quoted_string(s: &str) -> Option<String> {
     let trimmed = s.trim();
     let first = trimmed.as_bytes().first().copied()?;
@@ -2328,52 +1934,6 @@ fn extract_kv_bool(text: &str, key: &str) -> Option<bool> {
         search = pos + key.len();
     }
     None
-}
-
-fn extract_js_string_prop(obj: &str, key: &str) -> Option<String> {
-    let mut search = 0usize;
-    while let Some(rel) = obj[search..].find(key) {
-        let pos = search + rel;
-        let after = obj[pos + key.len()..]
-            .trim_start()
-            .trim_start_matches(['"', '\''])
-            .trim_start();
-        if let Some(rhs) = after.strip_prefix(':') {
-            if let Some(val) = parse_quoted_string(rhs.trim_start()) {
-                return Some(val);
-            }
-        }
-        search = pos + key.len();
-    }
-    None
-}
-
-fn extract_js_bool_prop(obj: &str, key: &str) -> Option<bool> {
-    let mut search = 0usize;
-    while let Some(rel) = obj[search..].find(key) {
-        let pos = search + rel;
-        let after = obj[pos + key.len()..]
-            .trim_start()
-            .trim_start_matches(['"', '\''])
-            .trim_start();
-        if let Some(rhs) = after.strip_prefix(':') {
-            let v = rhs.trim_start();
-            if v.starts_with("true") {
-                return Some(true);
-            }
-            if v.starts_with("false") {
-                return Some(false);
-            }
-        }
-        search = pos + key.len();
-    }
-    None
-}
-
-fn extract_call_first_string(expr: &str, call_prefix: &str) -> Option<String> {
-    let idx = expr.find(call_prefix)?;
-    let rest = &expr[idx + call_prefix.len()..];
-    parse_quoted_string(rest.trim_start())
 }
 
 fn extract_json_object_from_expr(expr: &str) -> Option<Map<String, Value>> {

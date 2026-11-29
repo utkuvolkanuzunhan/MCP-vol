@@ -49,6 +49,8 @@ let report = audit_rmcp(&tools);
 let scan: SourceScanReport = scan_path(std::path::Path::new("./src"))?;
 let scan_report = Auditor::default().audit(&scan.to_catalog());
 // `scan_report.to_sarif_json()` automatically emits SARIF 2.1.0 `physicalLocation` (`file:line:column`)!
+// Values the scanner cannot evaluate statically (a call into an unscanned package) are listed in
+// `ToolSpec::unresolved` (tool-relative JSON pointers) and skipped by the rules, never reported as missing.
 
 // 5) Multi-server stack composition & namespace-prefix simulation
 let composed: ComposeReport = compose_catalogs(
