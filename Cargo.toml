@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/mcp-vol",
     "crates/mcp-vol-cli",
+    "crates/mcp-vol-wasm",
 ]
 
 [workspace.package]
