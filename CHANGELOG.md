@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
+### Upgrading from 0.1
+- `mcp-vol patch` / `suggest_patches` paths now address tools by array index (`/tools/3/...`), not by name. Use each patch's `tool` field if you read tool names out of paths.
+- `mcp-vol scan` exits 2 (`NO_TOOLS_FOUND`) when it finds no tools; pass `--allow-empty` for the old behavior.
+- Minimum Rust: the CLI needs 1.85 and the `rmcp` feature needs 1.88; the library alone still builds on 1.82.
+- GitHub Action users: change `uses: utkuvolkanuzunhan/MCP-vol@v0.1.0` to `@v0.2.0`.
+
 ### Added
 - **`mcp-vol badge`:** prints a README badge for the audit score from any `check` source, `--scan <path>`, or an existing `--report`. `--format markdown` (default) gives a shields.io image link, `json` a shields.io endpoint document for CI-refreshed badges, and `svg` a self-contained badge that needs no external service. Pure formatting in the CLI: no network calls and no new dependencies. Projects using it can list themselves in `USED_BY.md`.
 - **Browser playground (https://utkuvolkanuzunhan.github.io/MCP-vol/):** the auditor compiled to WebAssembly (`crates/mcp-vol-wasm`, a dependency-free C-ABI wrapper) behind a static page in `playground/`. Paste a `tools/list` JSON or Rust/TypeScript/Python/Go source and see the score, findings, `fix_hint`s, RFC 6902 patches and the auto-fixed catalog without installing anything; the 16 official reference-server catalogs load as one-click examples and results can be shared by URL. Deployed to GitHub Pages by `.github/workflows/pages.yml`; CI builds it on every PR.
@@ -74,3 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Distroless multi-stage `Dockerfile` (MCP Registry OCI label) and `[package.metadata.binstall]` for instant `cargo binstall mcp-vol-cli`.
 - **AI Discovery & Ecosystem Integration:** Ships with `llms.txt`, `llms-full.txt`, `context7.json`, official MCP Registry `server.json`, `skills/mcp-vol-audit/SKILL.md`, `AGENTS.md`, prebuilt-binary Composite GitHub Action (`action.yml` supporting `scan`, `file`, `stdio`, `http`), and cross-platform Release workflow (`release.yml`).
 - **Reproducible real-world benchmark:** 16 official MCP reference servers (115 tools), 2 multi-server stacks (Coding Agent & DevOps), 4 selection eval suites (44 queries with NDCG@3), and 1,000-tool `Bm25Index` scale benchmark in `benchmarks/REPORT.md`.
+
+[Unreleased]: https://github.com/utkuvolkanuzunhan/MCP-vol/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/utkuvolkanuzunhan/MCP-vol/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/utkuvolkanuzunhan/MCP-vol/releases/tag/v0.1.0

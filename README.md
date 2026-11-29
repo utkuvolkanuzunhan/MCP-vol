@@ -169,7 +169,7 @@ Place a `.mcp-vol.json` in your repository root (see [`examples/mcp-vol.json`](e
 Downloads the prebuilt release binary in ~1 second (works natively in TypeScript, Python, Go, and Rust repos) with automatic `cargo install` fallback. Supports `scan:` (zero-build inline PR annotations), `stdio:`, `http:`, or `file:`:
 
 ```yaml
-- uses: utkuvolkanuzunhan/MCP-vol@v0.1.0
+- uses: utkuvolkanuzunhan/MCP-vol@v0.2.0
   with:
     scan: "./src"            # or stdio: "node dist/index.js" / http: "http://127.0.0.1:8080/mcp" / file: "tools.json"
     format: markdown
