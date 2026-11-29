@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **pre-commit integration (`.pre-commit-hooks.yaml`):** `mcp-vol-scan` (static scan, runs when Rust/TS/JS/Python/Go files change) and opt-in `mcp-vol-check` (committed `tools/list` JSON catalog). Both call the `mcp-vol` binary from `PATH`.
 - **`tools/list` pagination over `--http`:** the zero-dependency Streamable HTTP client now follows `nextCursor` across pages on the same `Mcp-Session-Id`, matching `--stdio`.
 
+- **Authenticated and HTTPS `--http` sources (CLI):** global `--header "Name: value"` (repeatable) and `--bearer-token-env VAR` (sends `Authorization: Bearer` from an environment variable, keeping tokens out of shell history). `https://` URLs work with the opt-in `https` Cargo feature (`cargo install mcp-vol-cli --features https`), which uses pure-Rust `rustls` + Mozilla roots and no async runtime; `--ca-cert` adds a private CA. The default build is unchanged and dependency-free. Header values are validated against CR/LF injection, client-managed headers (`Host`, `Content-Length`, `Mcp-Session-Id`, ...) cannot be overridden, URL-embedded credentials are rejected, and a warning is printed when `Authorization` would go over plain `http://` to a non-loopback host. Full OAuth flows are out of scope; pass an already-issued access token.
+
 ### Changed
 - `SourceLanguage` is now `#[non_exhaustive]` so future scanner languages are not breaking changes.
 - `--stdio` and `--http` share one pagination loop (`pagination.rs`). A repeated cursor, a non-string `nextCursor`, or more than 100 pages now fails with an actionable error instead of silently auditing a truncated catalog.

@@ -27,6 +27,19 @@ use serde_json::json;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+
+    /// Extra request header for `--http` sources, e.g. `--header "X-Api-Key: ..."` (repeatable).
+    #[arg(long = "header", global = true, value_name = "NAME: VALUE")]
+    headers: Vec<String>,
+
+    /// Send `Authorization: Bearer <token>` on `--http`, reading the token from this environment variable
+    /// (keeps secrets out of shell history and process lists).
+    #[arg(long = "bearer-token-env", global = true, value_name = "ENV_VAR")]
+    bearer_token_env: Option<String>,
+
+    /// Extra PEM CA bundle to trust for `--http https://...` (requires the `https` feature).
+    #[arg(long = "ca-cert", global = true, value_name = "PEM_FILE")]
+    ca_cert: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -40,7 +53,7 @@ enum Commands {
         #[arg(long)]
         stdio: Option<String>,
 
-        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        /// Inspect a Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`; `https://` with the `https` feature).
         #[arg(long)]
         http: Option<String>,
 
@@ -156,7 +169,7 @@ enum Commands {
         #[arg(long)]
         stdio: Option<String>,
 
-        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        /// Inspect a Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`; `https://` with the `https` feature).
         #[arg(long)]
         http: Option<String>,
 
@@ -182,7 +195,7 @@ enum Commands {
         #[arg(long)]
         stdio: Option<String>,
 
-        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        /// Inspect a Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`; `https://` with the `https` feature).
         #[arg(long)]
         http: Option<String>,
 
@@ -208,7 +221,7 @@ enum Commands {
         #[arg(long)]
         stdio: Option<String>,
 
-        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        /// Inspect a Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`; `https://` with the `https` feature).
         #[arg(long)]
         http: Option<String>,
 
@@ -242,7 +255,7 @@ enum Commands {
         #[arg(long)]
         stdio: Option<String>,
 
-        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        /// Inspect a Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`; `https://` with the `https` feature).
         #[arg(long)]
         http: Option<String>,
 
@@ -269,7 +282,7 @@ enum Commands {
         #[arg(long)]
         stdio: Option<String>,
 
-        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        /// Inspect a Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`; `https://` with the `https` feature).
         #[arg(long)]
         http: Option<String>,
 
@@ -312,7 +325,7 @@ enum Commands {
         #[arg(long)]
         stdio: Option<String>,
 
-        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        /// Inspect a Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`; `https://` with the `https` feature).
         #[arg(long)]
         http: Option<String>,
 
@@ -347,7 +360,7 @@ enum Commands {
         #[arg(long)]
         stdio: Option<String>,
 
-        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        /// Inspect a Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`; `https://` with the `https` feature).
         #[arg(long)]
         http: Option<String>,
 
@@ -597,7 +610,37 @@ fn main() -> ExitCode {
     }
 }
 
+fn configure_http(cli: &Cli) -> Result<(), CliErr> {
+    let invalid = |e: String| {
+        CliErr::new(
+            "INVALID_ARGS",
+            e,
+            "Use `--header \"Name: value\"` and `--bearer-token-env VAR` with a set, non-empty variable.",
+        )
+    };
+    let mut headers = Vec::with_capacity(cli.headers.len() + 1);
+    for raw in &cli.headers {
+        headers.push(http_client::parse_header(raw).map_err(invalid)?);
+    }
+    if let Some(var) = &cli.bearer_token_env {
+        headers.push(http_client::bearer_header_from_env(var).map_err(invalid)?);
+    }
+    if cli.ca_cert.is_some() && !cfg!(feature = "https") {
+        return Err(CliErr::new(
+            "INVALID_ARGS",
+            "`--ca-cert` needs the opt-in `https` feature",
+            "Install with `cargo install mcp-vol-cli --features https`.",
+        ));
+    }
+    http_client::set_http_options(http_client::HttpOptions {
+        headers,
+        ca_cert: cli.ca_cert.clone(),
+    });
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<ExitCode, CliErr> {
+    configure_http(&cli)?;
     match cli.command {
         Commands::Check {
             file,
@@ -1400,7 +1443,7 @@ fn load_catalog(
             CliErr::new(
                 "HTTP_ERROR",
                 e,
-                "Verify the local Streamable HTTP MCP server is listening on `http://<host>:<port>/<path>`.",
+                "Verify the Streamable HTTP MCP server is reachable at `http(s)://<host>[:<port>]/<path>` and that any required `--header` / `--bearer-token-env` auth is set.",
             )
         });
     }
