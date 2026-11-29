@@ -1,0 +1,44 @@
+{
+  "cases": [
+    {
+      "id": "sl-01",
+      "query": "list public Slack channels in the workspace",
+      "expected_tool": "slack_list_channels"
+    },
+    {
+      "id": "sl-02",
+      "query": "post a new message into a Slack channel",
+      "expected_tool": "slack_post_message"
+    },
+    {
+      "id": "sl-03",
+      "query": "reply inside an existing Slack message thread",
+      "expected_tool": "slack_reply_to_thread"
+    },
+    {
+      "id": "sl-04",
+      "query": "add a thumbs up emoji reaction to a Slack message",
+      "expected_tool": "slack_add_reaction"
+    },
+    {
+      "id": "sl-05",
+      "query": "fetch recent messages from a channel history",
+      "expected_tool": "slack_get_channel_history"
+    },
+    {
+      "id": "sl-06",
+      "query": "read all replies posted under a specific Slack thread",
+      "expected_tool": "slack_get_thread_replies"
+    },
+    {
+      "id": "sl-07",
+      "query": "list all users in the Slack workspace",
+      "expected_tool": "slack_get_users"
+    },
+    {
+      "id": "sl-08",
+      "query": "get detailed profile information for one Slack user ID",
+      "expected_tool": "slack_get_user_profile"
+    }
+  ]
+}

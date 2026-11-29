@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.utkuvolkanuzunhan/mcp-vol",
+  "title": "mcp-vol",
+  "description": "Zero-LLM deterministic MCP linter (24 rules), stack composer, RFC 6902 patcher & BM25 eval server.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/utkuvolkanuzunhan/MCP-vol",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "mcp-vol-cli",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "isRequired": true,
+          "description": "Starts mcp-vol as a read-only stdio MCP server exposing 7 auditing, composition, and routing tools."
+        }
+      ]
+    }
+  ]
+}

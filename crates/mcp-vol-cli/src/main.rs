@@ -1,0 +1,1441 @@
+mod http_client;
+mod mcp_server;
+mod stdio_client;
+
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use mcp_vol::{
+    all_rules, apply_patches, compare_rankers, compose_catalogs, diff_reports, explain_query,
+    json_schema_for, parse_mcp_client_config, scan_path, suggest_patches, AuditConfig, AuditReport,
+    Auditor, Bm25Index, Bm25Ranker, Catalog, EvalSuite, HybridRanker, PatchConfidence, Ranker,
+    SchemaTarget, Severity, TfIdfRanker,
+};
+use serde_json::json;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "mcp-vol",
+    version,
+    about = "Zero-LLM, deterministic MCP tool auditor (VOL001-VOL024), static source scanner, multi-server composer, RFC 6902 auto-fixer, and BM25/hybrid eval harness for AI agents."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Audit an MCP tool catalog from a JSON file, stdin (`-`), live `--stdio`, or local `--http`.
+    Check {
+        /// Path to a JSON file containing MCP tools (`-` for stdin). Omit when using `--stdio`/`--http`.
+        file: Option<PathBuf>,
+
+        /// Spawn a live MCP server command over stdio and inspect its `tools/list` output.
+        #[arg(long)]
+        stdio: Option<String>,
+
+        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        #[arg(long)]
+        http: Option<String>,
+
+        /// Wall-clock timeout in seconds for `--stdio` or `--http` inspection.
+        #[arg(long, default_value_t = stdio_client::DEFAULT_STDIO_TIMEOUT_SECS)]
+        timeout_secs: u64,
+
+        /// Optional JSON config file path (auto-loads `.mcp-vol.json` in CWD if present).
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Output format (defaults to `json` for AI agents and CI pipelines).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+        format: OutputFormat,
+
+        /// Emit minified single-line JSON (saves ~30-50% agent context tokens).
+        #[arg(long)]
+        compact: bool,
+
+        /// Cap the number of findings returned (retains highest-severity findings first; keeps full summary totals).
+        #[arg(long)]
+        max_findings: Option<usize>,
+
+        /// Minimum finding severity that triggers a non-zero exit code.
+        #[arg(long, value_enum)]
+        fail_on: Option<FailOnArg>,
+
+        /// Composite similarity cutoff for VOL014 collision errors (0.0-1.0).
+        #[arg(long)]
+        collision_threshold: Option<f32>,
+
+        /// Per-tool description token budget threshold for VOL012.
+        #[arg(long)]
+        max_tool_tokens: Option<usize>,
+
+        /// Full catalog serialized token budget threshold for VOL012.
+        #[arg(long)]
+        max_catalog_tokens: Option<usize>,
+
+        /// Disable specific rule IDs (repeatable, e.g., `--disable VOL013`).
+        #[arg(long = "disable")]
+        disabled_rules: Vec<String>,
+    },
+
+    /// Statically scan Rust (`rmcp`), TypeScript, and Python source files for MCP tools without compiling or running the server.
+    Scan {
+        /// Source file or directory path to scan recursively.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Optional JSON config file path (auto-loads `.mcp-vol.json` in CWD if present).
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Output format (defaults to `json`; `sarif` emits inline `file:line:col` PR annotations).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+        format: OutputFormat,
+
+        /// Emit the raw `SourceScanReport` JSON (discovered tools + locations) instead of running the audit.
+        #[arg(long)]
+        emit_catalog: bool,
+
+        /// Emit minified single-line JSON for token-constrained AI agents.
+        #[arg(long)]
+        compact: bool,
+
+        /// Cap the number of findings returned.
+        #[arg(long)]
+        max_findings: Option<usize>,
+
+        /// Minimum finding severity that triggers exit code 1.
+        #[arg(long, value_enum)]
+        fail_on: Option<FailOnArg>,
+    },
+
+    /// Audit a composed multi-server agent stack for per-server token share, cross-server duplicates, and deferral candidates.
+    Compose {
+        /// Named server catalog inputs (`name=path.json` or `name=stdio:<cmd>` or `name=http://...`). Repeatable.
+        #[arg(long = "server")]
+        servers: Vec<String>,
+
+        /// Path to a client MCP config (`claude_desktop_config.json`, `.mcp.json`, `.cursor/mcp.json`).
+        #[arg(long)]
+        mcp_config: Option<PathBuf>,
+
+        /// Wall-clock timeout in seconds when connecting to live stdio/HTTP servers.
+        #[arg(long, default_value_t = stdio_client::DEFAULT_STDIO_TIMEOUT_SECS)]
+        timeout_secs: u64,
+
+        /// Optional JSON config file path (auto-loads `.mcp-vol.json` in CWD if present).
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Output format (`json`, `text`, or `markdown`).
+        #[arg(long, value_enum, default_value_t = EvalFormat::Json)]
+        format: EvalFormat,
+
+        /// Emit minified single-line JSON.
+        #[arg(long)]
+        compact: bool,
+
+        /// Exit with code 1 if any exact duplicate tool names collide across distinct servers.
+        #[arg(long)]
+        fail_on_duplicates: bool,
+    },
+
+    /// Generate a prioritized, worst-tool-first repair plan for AI coding agents.
+    Plan {
+        /// Path to a JSON file containing MCP tools (`-` for stdin). Omit when using `--stdio`/`--http`.
+        file: Option<PathBuf>,
+
+        /// Spawn a live MCP server command over stdio.
+        #[arg(long)]
+        stdio: Option<String>,
+
+        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        #[arg(long)]
+        http: Option<String>,
+
+        /// Wall-clock timeout in seconds for `--stdio` or `--http` inspection.
+        #[arg(long, default_value_t = stdio_client::DEFAULT_STDIO_TIMEOUT_SECS)]
+        timeout_secs: u64,
+
+        /// Optional JSON config file path (auto-loads `.mcp-vol.json` in CWD if present).
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Output format (`json` or `markdown`).
+        #[arg(long, value_enum, default_value_t = PlanFormat::Markdown)]
+        format: PlanFormat,
+    },
+
+    /// Emit deterministic RFC 6902 JSON Patch suggestions for mechanically fixable findings.
+    Patch {
+        /// Path to a JSON file containing MCP tools (`-` for stdin). Omit when using `--stdio`/`--http`.
+        file: Option<PathBuf>,
+
+        /// Spawn a live MCP server command over stdio.
+        #[arg(long)]
+        stdio: Option<String>,
+
+        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        #[arg(long)]
+        http: Option<String>,
+
+        /// Wall-clock timeout in seconds for `--stdio` or `--http` inspection.
+        #[arg(long, default_value_t = stdio_client::DEFAULT_STDIO_TIMEOUT_SECS)]
+        timeout_secs: u64,
+
+        /// Optional JSON config file path (auto-loads `.mcp-vol.json` in CWD if present).
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Emit minified single-line JSON for token-constrained AI agents.
+        #[arg(long)]
+        compact: bool,
+    },
+
+    /// Deterministically apply mechanical RFC 6902 patches and verify before/after score lift.
+    Fix {
+        /// Path to a JSON file containing MCP tools (`-` for stdin). Omit when using `--stdio`/`--http`.
+        file: Option<PathBuf>,
+
+        /// Spawn a live MCP server command over stdio.
+        #[arg(long)]
+        stdio: Option<String>,
+
+        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        #[arg(long)]
+        http: Option<String>,
+
+        /// Wall-clock timeout in seconds for `--stdio` or `--http` inspection.
+        #[arg(long, default_value_t = stdio_client::DEFAULT_STDIO_TIMEOUT_SECS)]
+        timeout_secs: u64,
+
+        /// Optional JSON config file path (auto-loads `.mcp-vol.json` in CWD if present).
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Minimum patch confidence to apply (`high` = safe contradictions/stubs/schema bugs; `medium` = also infer annotations/names/limits).
+        #[arg(long, value_enum, default_value_t = ConfidenceArg::High)]
+        min_confidence: ConfidenceArg,
+
+        /// Overwrite the input JSON file in-place with the fixed `{"tools":[...]}` catalog and print the before/after summary.
+        #[arg(long)]
+        write: bool,
+
+        /// Emit minified single-line JSON for token-constrained AI agents.
+        #[arg(long)]
+        compact: bool,
+    },
+
+    /// Synthesize a deterministic zero-LLM starter (or `--adversarial` sibling-disambiguation) EvalSuite JSON.
+    GenEval {
+        /// Path to a JSON file containing MCP tools (`-` for stdin). Omit when using `--stdio`/`--http`.
+        file: Option<PathBuf>,
+
+        /// Spawn a live MCP server command over stdio.
+        #[arg(long)]
+        stdio: Option<String>,
+
+        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        #[arg(long)]
+        http: Option<String>,
+
+        /// Wall-clock timeout in seconds for `--stdio` or `--http` inspection.
+        #[arg(long, default_value_t = stdio_client::DEFAULT_STDIO_TIMEOUT_SECS)]
+        timeout_secs: u64,
+
+        /// Generate hard sibling-disambiguation queries targeting overlapping pairs instead of baseline coverage queries.
+        #[arg(long)]
+        adversarial: bool,
+
+        /// Emit minified single-line JSON for token-constrained AI agents.
+        #[arg(long)]
+        compact: bool,
+    },
+
+    /// Evaluate query-to-tool selection accuracy (Top-1, Recall@k, MRR, NDCG@k, confusion matrix).
+    Eval {
+        /// Path to MCP tools JSON file (omit when using `--stdio`/`--http`).
+        #[arg(long)]
+        tools: Option<PathBuf>,
+
+        /// Spawn a live MCP server over stdio to obtain the tool catalog.
+        #[arg(long)]
+        stdio: Option<String>,
+
+        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        #[arg(long)]
+        http: Option<String>,
+
+        /// Wall-clock timeout in seconds for `--stdio` or `--http` inspection.
+        #[arg(long, default_value_t = stdio_client::DEFAULT_STDIO_TIMEOUT_SECS)]
+        timeout_secs: u64,
+
+        /// Path to the query-to-expected-tool evaluation suite JSON file.
+        #[arg(long)]
+        suite: PathBuf,
+
+        /// Built-in deterministic ranker algorithm (`bm25`, `tfidf`, or `hybrid` RRF).
+        #[arg(long, value_enum, default_value_t = RankerChoice::Bm25)]
+        ranker: RankerChoice,
+
+        /// Number of top ranked tools to inspect for Recall@k and failure diagnostics.
+        #[arg(long, default_value_t = 3)]
+        top_k: usize,
+
+        /// Fail with exit code 1 if Top-1 accuracy is strictly below this threshold (0.0-1.0).
+        #[arg(long)]
+        min_top1: Option<f32>,
+
+        /// Fail with exit code 1 if Recall@k is strictly below this threshold (0.0-1.0).
+        #[arg(long)]
+        min_recall: Option<f32>,
+
+        /// Output format (`json`, `text`, or `markdown`).
+        #[arg(long, value_enum, default_value_t = EvalFormat::Json)]
+        format: EvalFormat,
+    },
+
+    /// Explain term-by-term and field-by-field why BM25 ranked specific tools for a query.
+    Explain {
+        /// Path to MCP tools JSON file (omit when using `--stdio`/`--http`).
+        #[arg(long)]
+        tools: Option<PathBuf>,
+
+        /// Spawn a live MCP server over stdio.
+        #[arg(long)]
+        stdio: Option<String>,
+
+        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        #[arg(long)]
+        http: Option<String>,
+
+        /// Wall-clock timeout in seconds for `--stdio` or `--http` inspection.
+        #[arg(long, default_value_t = stdio_client::DEFAULT_STDIO_TIMEOUT_SECS)]
+        timeout_secs: u64,
+
+        /// Natural-language query to trace through BM25 ranking.
+        #[arg(long)]
+        query: String,
+
+        /// Number of top candidates to explain.
+        #[arg(long, default_value_t = 5)]
+        top_k: usize,
+
+        /// Output format (`json` or `text`).
+        #[arg(long, value_enum, default_value_t = RulesFormat::Json)]
+        format: RulesFormat,
+
+        /// Emit minified single-line JSON.
+        #[arg(long)]
+        compact: bool,
+    },
+
+    /// Benchmark `bm25`, `tfidf`, and `hybrid` rankers side-by-side on the same eval suite.
+    CompareRankers {
+        /// Path to MCP tools JSON file (omit when using `--stdio`/`--http`).
+        #[arg(long)]
+        tools: Option<PathBuf>,
+
+        /// Spawn a live MCP server over stdio.
+        #[arg(long)]
+        stdio: Option<String>,
+
+        /// Inspect a local Streamable HTTP MCP server (`http://127.0.0.1:<port>/mcp`).
+        #[arg(long)]
+        http: Option<String>,
+
+        /// Wall-clock timeout in seconds for `--stdio` or `--http` inspection.
+        #[arg(long, default_value_t = stdio_client::DEFAULT_STDIO_TIMEOUT_SECS)]
+        timeout_secs: u64,
+
+        /// Path to the query-to-expected-tool evaluation suite JSON file.
+        #[arg(long)]
+        suite: PathBuf,
+
+        /// Number of top ranked tools to evaluate for Recall@k and NDCG@k.
+        #[arg(long, default_value_t = 3)]
+        top_k: usize,
+
+        /// Output format (`json`, `text`, or `markdown`).
+        #[arg(long, value_enum, default_value_t = EvalFormat::Json)]
+        format: EvalFormat,
+
+        /// Emit minified single-line JSON.
+        #[arg(long)]
+        compact: bool,
+    },
+
+    /// Compare two `mcp-vol check --format json` reports for quality regressions and cache-busting drift.
+    Diff {
+        /// Baseline audit report JSON path.
+        baseline: PathBuf,
+
+        /// Current audit report JSON path.
+        current: PathBuf,
+
+        /// Output format (`json`, `text`, or `markdown`).
+        #[arg(long, value_enum, default_value_t = EvalFormat::Json)]
+        format: EvalFormat,
+
+        /// Exit with code 1 if quality score dropped or new errors were introduced.
+        #[arg(long)]
+        fail_on_regression: bool,
+    },
+
+    /// Scaffold `.mcp-vol.json` (and optional Rust `rmcp` CI gate test) in a repository.
+    Init {
+        /// Target repository directory (defaults to current working directory).
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Also create a starter Rust `rmcp` test gate (`tests/mcp_vol_gate.rs`).
+        #[arg(long)]
+        rmcp: bool,
+
+        /// Overwrite existing scaffold files if present.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Print Draft 2020-12 JSON Schema for any `mcp-vol` report or `.mcp-vol.json` config.
+    Schema {
+        /// Target schema (`audit`, `eval`, `diff`, `plan`, `patch`, `apply`, `compose`, `scan`, `compare`, or `config`).
+        #[arg(value_enum, default_value_t = SchemaArg::Audit)]
+        target: SchemaArg,
+    },
+
+    /// List all 24 built-in deterministic VOL001-VOL024 audit rules.
+    Rules {
+        /// Output format (`json` or `text`).
+        #[arg(long, value_enum, default_value_t = RulesFormat::Json)]
+        format: RulesFormat,
+    },
+
+    /// Run `mcp-vol` as a stdio MCP server exposing 7 self-audited tools for AI coding agents.
+    Mcp,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    Json,
+    Text,
+    Markdown,
+    Sarif,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EvalFormat {
+    Json,
+    Text,
+    Markdown,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PlanFormat {
+    Json,
+    Markdown,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum RulesFormat {
+    Json,
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum RankerChoice {
+    Bm25,
+    Tfidf,
+    Hybrid,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SchemaArg {
+    Audit,
+    Eval,
+    Diff,
+    Plan,
+    Patch,
+    Apply,
+    Compose,
+    Scan,
+    Compare,
+    Config,
+}
+
+impl From<SchemaArg> for SchemaTarget {
+    fn from(arg: SchemaArg) -> Self {
+        match arg {
+            SchemaArg::Audit => SchemaTarget::AuditReport,
+            SchemaArg::Eval => SchemaTarget::EvalReport,
+            SchemaArg::Diff => SchemaTarget::AuditDiff,
+            SchemaArg::Plan => SchemaTarget::RepairPlan,
+            SchemaArg::Patch => SchemaTarget::PatchSet,
+            SchemaArg::Apply => SchemaTarget::ApplyReport,
+            SchemaArg::Compose => SchemaTarget::ComposeReport,
+            SchemaArg::Scan => SchemaTarget::SourceScanReport,
+            SchemaArg::Compare => SchemaTarget::RankerComparison,
+            SchemaArg::Config => SchemaTarget::AuditConfig,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum FailOnArg {
+    Error,
+    Warn,
+    Info,
+    None,
+}
+
+impl From<FailOnArg> for Option<Severity> {
+    fn from(arg: FailOnArg) -> Self {
+        match arg {
+            FailOnArg::Error => Some(Severity::Error),
+            FailOnArg::Warn => Some(Severity::Warn),
+            FailOnArg::Info => Some(Severity::Info),
+            FailOnArg::None => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ConfidenceArg {
+    High,
+    Medium,
+}
+
+impl From<ConfidenceArg> for PatchConfidence {
+    fn from(arg: ConfidenceArg) -> Self {
+        match arg {
+            ConfidenceArg::High => PatchConfidence::High,
+            ConfidenceArg::Medium => PatchConfidence::Medium,
+        }
+    }
+}
+
+struct CliErr {
+    code: &'static str,
+    message: String,
+    hint: &'static str,
+}
+
+impl CliErr {
+    fn new(code: &'static str, message: impl Into<String>, hint: &'static str) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint,
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let json_errors = matches!(
+        cli.command,
+        Commands::Check {
+            format: OutputFormat::Json,
+            ..
+        } | Commands::Scan {
+            format: OutputFormat::Json,
+            ..
+        } | Commands::Compose {
+            format: EvalFormat::Json,
+            ..
+        } | Commands::Patch { .. }
+            | Commands::Fix { .. }
+            | Commands::GenEval { .. }
+            | Commands::Eval {
+                format: EvalFormat::Json,
+                ..
+            }
+            | Commands::Explain {
+                format: RulesFormat::Json,
+                ..
+            }
+            | Commands::CompareRankers {
+                format: EvalFormat::Json,
+                ..
+            }
+            | Commands::Diff {
+                format: EvalFormat::Json,
+                ..
+            }
+            | Commands::Plan {
+                format: PlanFormat::Json,
+                ..
+            }
+            | Commands::Init { .. }
+            | Commands::Schema { .. }
+    );
+
+    match run(cli) {
+        Ok(code) => code,
+        Err(err) => {
+            if json_errors {
+                let payload = json!({
+                    "error": {
+                        "code": err.code,
+                        "message": err.message,
+                        "hint": err.hint
+                    }
+                });
+                eprintln!("{payload}");
+            } else {
+                eprintln!("error [{}]: {}\nhint: {}", err.code, err.message, err.hint);
+            }
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode, CliErr> {
+    match cli.command {
+        Commands::Check {
+            file,
+            stdio,
+            http,
+            timeout_secs,
+            config,
+            format,
+            compact,
+            max_findings,
+            fail_on,
+            collision_threshold,
+            max_tool_tokens,
+            max_catalog_tokens,
+            disabled_rules,
+        } => {
+            let catalog = load_catalog(
+                file.as_ref(),
+                stdio.as_deref(),
+                http.as_deref(),
+                Duration::from_secs(timeout_secs.max(1)),
+            )?;
+            let mut cfg = load_config(config.as_deref())?;
+            if let Some(f) = fail_on {
+                cfg.fail_on = f.into();
+            }
+            if let Some(t) = collision_threshold {
+                cfg.collision_threshold = t;
+            }
+            if let Some(m) = max_tool_tokens {
+                cfg.max_tool_tokens = m;
+            }
+            if let Some(m) = max_catalog_tokens {
+                cfg.max_catalog_tokens = m;
+            }
+            cfg.disabled_rules.extend(disabled_rules);
+
+            render_audit_and_exit(&catalog, cfg, format, compact, max_findings)
+        }
+
+        Commands::Scan {
+            path,
+            config,
+            format,
+            emit_catalog,
+            compact,
+            max_findings,
+            fail_on,
+        } => {
+            let scan_report = scan_path(&path).map_err(|e| {
+                CliErr::new(
+                    "SCAN_IO_ERROR",
+                    format!("failed to scan '{}': {e}", path.display()),
+                    "Verify the target file or directory path exists and is readable.",
+                )
+            })?;
+
+            if emit_catalog {
+                let out = if compact {
+                    scan_report.to_json_compact()
+                } else {
+                    scan_report.to_json_pretty()
+                }
+                .map_err(|e| {
+                    CliErr::new(
+                        "SERIALIZE_ERROR",
+                        e.to_string(),
+                        "SourceScanReport serialization failed.",
+                    )
+                })?;
+                println!("{out}");
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let catalog = scan_report.to_catalog();
+            let mut cfg = load_config(config.as_deref())?;
+            if let Some(f) = fail_on {
+                cfg.fail_on = f.into();
+            }
+            render_audit_and_exit(&catalog, cfg, format, compact, max_findings)
+        }
+
+        Commands::Compose {
+            servers,
+            mcp_config,
+            timeout_secs,
+            config,
+            format,
+            compact,
+            fail_on_duplicates,
+        } => {
+            let timeout = Duration::from_secs(timeout_secs.max(1));
+            let mut loaded_servers: Vec<(String, Catalog)> = Vec::new();
+
+            for spec in &servers {
+                let (name, source) = spec.split_once('=').ok_or_else(|| {
+                    CliErr::new(
+                        "INVALID_ARGS",
+                        format!("invalid `--server` entry '{spec}'"),
+                        "Expected `name=path.json`, `name=stdio:<cmd>`, or `name=http://host:port/mcp`.",
+                    )
+                })?;
+                let cat = if let Some(cmd) = source.strip_prefix("stdio:") {
+                    load_catalog(None, Some(cmd), None, timeout)?
+                } else if source.starts_with("http://") || source.starts_with("https://") {
+                    load_catalog(None, None, Some(source), timeout)?
+                } else {
+                    let p = PathBuf::from(source);
+                    load_catalog(Some(&p), None, None, timeout)?
+                };
+                loaded_servers.push((name.to_string(), cat));
+            }
+
+            if let Some(cfg_path) = mcp_config {
+                let raw = fs::read_to_string(&cfg_path).map_err(|e| {
+                    CliErr::new(
+                        "IO_ERROR",
+                        format!("failed to read MCP config '{}': {e}", cfg_path.display()),
+                        "Pass a valid `claude_desktop_config.json`, `.mcp.json`, or `.cursor/mcp.json` path.",
+                    )
+                })?;
+                let launches = parse_mcp_client_config(&raw).map_err(|e| {
+                    CliErr::new(
+                        "INVALID_MCP_CONFIG",
+                        e.to_string(),
+                        "Config must contain a top-level `mcpServers` or `servers` object.",
+                    )
+                })?;
+                for launch in launches {
+                    let cat = if let Some(cmd) = launch.stdio_command.as_deref() {
+                        load_catalog(None, Some(cmd), None, timeout)?
+                    } else if let Some(url) = launch.url.as_deref() {
+                        load_catalog(None, None, Some(url), timeout)?
+                    } else {
+                        continue;
+                    };
+                    loaded_servers.push((launch.name, cat));
+                }
+            }
+
+            if loaded_servers.is_empty() {
+                return Err(CliErr::new(
+                    "MISSING_INPUT",
+                    "provide at least one `--server name=source` or `--mcp-config <path>`",
+                    "Example: `mcp-vol compose --server github=github.json --server gitlab=gitlab.json`.",
+                ));
+            }
+
+            let cfg = load_config(config.as_deref())?;
+            let report = compose_catalogs(&loaded_servers, &cfg);
+            let rendered = match format {
+                EvalFormat::Json => if compact {
+                    report.to_json_compact()
+                } else {
+                    report.to_json_pretty()
+                }
+                .map_err(|e| {
+                    CliErr::new(
+                        "SERIALIZE_ERROR",
+                        e.to_string(),
+                        "ComposeReport serialization failed.",
+                    )
+                })?,
+                EvalFormat::Text => report.to_text(),
+                EvalFormat::Markdown => report.to_markdown(),
+            };
+            println!("{rendered}");
+
+            if fail_on_duplicates && report.cross_server_exact_duplicates > 0 {
+                Ok(ExitCode::from(1))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+
+        Commands::Plan {
+            file,
+            stdio,
+            http,
+            timeout_secs,
+            config,
+            format,
+        } => {
+            let catalog = load_catalog(
+                file.as_ref(),
+                stdio.as_deref(),
+                http.as_deref(),
+                Duration::from_secs(timeout_secs.max(1)),
+            )?;
+            let cfg = load_config(config.as_deref())?;
+            let plan = Auditor::new(cfg).audit(&catalog).to_repair_plan();
+
+            let rendered = match format {
+                PlanFormat::Json => plan.to_json_pretty().map_err(|e| {
+                    CliErr::new(
+                        "SERIALIZE_ERROR",
+                        e.to_string(),
+                        "RepairPlan serialization failed.",
+                    )
+                })?,
+                PlanFormat::Markdown => plan.to_markdown(),
+            };
+            println!("{rendered}");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Patch {
+            file,
+            stdio,
+            http,
+            timeout_secs,
+            config,
+            compact,
+        } => {
+            let catalog = load_catalog(
+                file.as_ref(),
+                stdio.as_deref(),
+                http.as_deref(),
+                Duration::from_secs(timeout_secs.max(1)),
+            )?;
+            let cfg = load_config(config.as_deref())?;
+            let report = Auditor::new(cfg).audit(&catalog);
+            let patches = suggest_patches(&catalog, &report);
+
+            let rendered = if compact {
+                patches.to_json_compact()
+            } else {
+                patches.to_json_pretty()
+            }
+            .map_err(|e| {
+                CliErr::new(
+                    "SERIALIZE_ERROR",
+                    e.to_string(),
+                    "PatchSet serialization failed.",
+                )
+            })?;
+            println!("{rendered}");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Fix {
+            file,
+            stdio,
+            http,
+            timeout_secs,
+            config,
+            min_confidence,
+            write,
+            compact,
+        } => {
+            if write
+                && (stdio.is_some()
+                    || http.is_some()
+                    || file.as_ref().is_none_or(|p| p.as_os_str() == "-"))
+            {
+                return Err(CliErr::new(
+                    "INVALID_ARGS",
+                    "`--write` requires a concrete JSON file path (cannot write in-place to stdin, `--stdio`, or `--http`)",
+                    "Omit `--write` to print the repaired catalog JSON to stdout, or pass a file path.",
+                ));
+            }
+            let catalog = load_catalog(
+                file.as_ref(),
+                stdio.as_deref(),
+                http.as_deref(),
+                Duration::from_secs(timeout_secs.max(1)),
+            )?;
+            let cfg = load_config(config.as_deref())?;
+            let (fixed_catalog, report) = apply_patches(&catalog, &cfg, min_confidence.into());
+
+            if write {
+                let path = file.as_ref().expect("validated above");
+                let serialized = fixed_catalog.to_mcp_json().map_err(|e| {
+                    CliErr::new(
+                        "SERIALIZE_ERROR",
+                        e.to_string(),
+                        "Fixed catalog serialization failed.",
+                    )
+                })?;
+                fs::write(path, serialized).map_err(|e| {
+                    CliErr::new(
+                        "IO_ERROR",
+                        format!("failed to write '{}': {e}", path.display()),
+                        "Verify write permissions on the target catalog JSON file.",
+                    )
+                })?;
+                let out = if compact {
+                    report.to_json_compact()
+                } else {
+                    report.to_json_pretty()
+                }
+                .map_err(|e| {
+                    CliErr::new(
+                        "SERIALIZE_ERROR",
+                        e.to_string(),
+                        "ApplyReport serialization failed.",
+                    )
+                })?;
+                println!("{out}");
+            } else {
+                let combined = json!({
+                    "report": report,
+                    "tools": fixed_catalog.tools(),
+                });
+                let out = if compact {
+                    serde_json::to_string(&combined)
+                } else {
+                    serde_json::to_string_pretty(&combined)
+                }
+                .map_err(|e| {
+                    CliErr::new(
+                        "SERIALIZE_ERROR",
+                        e.to_string(),
+                        "Fix output serialization failed.",
+                    )
+                })?;
+                println!("{out}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::GenEval {
+            file,
+            stdio,
+            http,
+            timeout_secs,
+            adversarial,
+            compact,
+        } => {
+            let catalog = load_catalog(
+                file.as_ref(),
+                stdio.as_deref(),
+                http.as_deref(),
+                Duration::from_secs(timeout_secs.max(1)),
+            )?;
+            let suite = if adversarial {
+                EvalSuite::generate_adversarial(&catalog)
+            } else {
+                EvalSuite::generate_baseline(&catalog)
+            };
+            let rendered = if compact {
+                suite.to_json_compact()
+            } else {
+                suite.to_json_pretty()
+            }
+            .map_err(|e| {
+                CliErr::new(
+                    "SERIALIZE_ERROR",
+                    e.to_string(),
+                    "EvalSuite serialization failed.",
+                )
+            })?;
+            println!("{rendered}");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Eval {
+            tools,
+            stdio,
+            http,
+            timeout_secs,
+            suite,
+            ranker,
+            top_k,
+            min_top1,
+            min_recall,
+            format,
+        } => {
+            let catalog = load_catalog(
+                tools.as_ref(),
+                stdio.as_deref(),
+                http.as_deref(),
+                Duration::from_secs(timeout_secs.max(1)),
+            )?;
+            let eval_suite = load_eval_suite(&suite)?;
+            let ranker_impl: Box<dyn Ranker> = match ranker {
+                RankerChoice::Bm25 => Box::new(Bm25Index::build(&catalog)),
+                RankerChoice::Tfidf => Box::new(TfIdfRanker::default()),
+                RankerChoice::Hybrid => Box::new(HybridRanker::default()),
+            };
+            let report = eval_suite.run(&catalog, ranker_impl.as_ref(), top_k);
+
+            let rendered = match format {
+                EvalFormat::Json => report.to_json_pretty().map_err(|e| {
+                    CliErr::new(
+                        "SERIALIZE_ERROR",
+                        e.to_string(),
+                        "EvalReport serialization failed.",
+                    )
+                })?,
+                EvalFormat::Text => report.to_text(),
+                EvalFormat::Markdown => report.to_markdown(),
+            };
+            println!("{rendered}");
+
+            let failed_top1 = min_top1.is_some_and(|min| report.top1_accuracy < min);
+            let failed_recall = min_recall.is_some_and(|min| report.recall_at_k < min);
+            if failed_top1 || failed_recall {
+                Ok(ExitCode::from(1))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+
+        Commands::Explain {
+            tools,
+            stdio,
+            http,
+            timeout_secs,
+            query,
+            top_k,
+            format,
+            compact,
+        } => {
+            let catalog = load_catalog(
+                tools.as_ref(),
+                stdio.as_deref(),
+                http.as_deref(),
+                Duration::from_secs(timeout_secs.max(1)),
+            )?;
+            let explanation = explain_query(&catalog, &query, Bm25Ranker::default(), top_k);
+            let rendered = match format {
+                RulesFormat::Json => if compact {
+                    serde_json::to_string(&explanation)
+                } else {
+                    serde_json::to_string_pretty(&explanation)
+                }
+                .map_err(|e| {
+                    CliErr::new(
+                        "SERIALIZE_ERROR",
+                        e.to_string(),
+                        "QueryExplanation serialization failed.",
+                    )
+                })?,
+                RulesFormat::Text => explanation.to_text(),
+            };
+            println!("{rendered}");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::CompareRankers {
+            tools,
+            stdio,
+            http,
+            timeout_secs,
+            suite,
+            top_k,
+            format,
+            compact,
+        } => {
+            let catalog = load_catalog(
+                tools.as_ref(),
+                stdio.as_deref(),
+                http.as_deref(),
+                Duration::from_secs(timeout_secs.max(1)),
+            )?;
+            let eval_suite = load_eval_suite(&suite)?;
+            let bm25 = Bm25Index::build(&catalog);
+            let tfidf = TfIdfRanker::default();
+            let hybrid = HybridRanker::default();
+            let comparison = compare_rankers(
+                &eval_suite,
+                &catalog,
+                &[("bm25", &bm25), ("tfidf", &tfidf), ("hybrid", &hybrid)],
+                top_k,
+            );
+
+            let rendered = match format {
+                EvalFormat::Json => if compact {
+                    comparison.to_json_compact()
+                } else {
+                    comparison.to_json_pretty()
+                }
+                .map_err(|e| {
+                    CliErr::new(
+                        "SERIALIZE_ERROR",
+                        e.to_string(),
+                        "RankerComparison serialization failed.",
+                    )
+                })?,
+                EvalFormat::Text => comparison.to_text(),
+                EvalFormat::Markdown => comparison.to_markdown(),
+            };
+            println!("{rendered}");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Diff {
+            baseline,
+            current,
+            format,
+            fail_on_regression,
+        } => {
+            let base_raw = fs::read_to_string(&baseline).map_err(|e| {
+                CliErr::new(
+                    "IO_ERROR",
+                    format!("failed to read baseline '{}': {e}", baseline.display()),
+                    "Generate reports first via `mcp-vol check <tools> --format json > baseline.json`.",
+                )
+            })?;
+            let curr_raw = fs::read_to_string(&current).map_err(|e| {
+                CliErr::new(
+                    "IO_ERROR",
+                    format!("failed to read current '{}': {e}", current.display()),
+                    "Generate reports first via `mcp-vol check <tools> --format json > current.json`.",
+                )
+            })?;
+            let base_report: AuditReport = serde_json::from_str(&base_raw).map_err(|e| {
+                CliErr::new(
+                    "INVALID_REPORT_JSON",
+                    format!("invalid baseline report JSON: {e}"),
+                    "Run `mcp-vol schema audit` to inspect the expected AuditReport JSON schema.",
+                )
+            })?;
+            let curr_report: AuditReport = serde_json::from_str(&curr_raw).map_err(|e| {
+                CliErr::new(
+                    "INVALID_REPORT_JSON",
+                    format!("invalid current report JSON: {e}"),
+                    "Run `mcp-vol schema audit` to inspect the expected AuditReport JSON schema.",
+                )
+            })?;
+
+            let diff = diff_reports(&base_report, &curr_report);
+            let rendered = match format {
+                EvalFormat::Json => diff.to_json_pretty().map_err(|e| {
+                    CliErr::new(
+                        "SERIALIZE_ERROR",
+                        e.to_string(),
+                        "Diff serialization failed.",
+                    )
+                })?,
+                EvalFormat::Text => diff.to_text(),
+                EvalFormat::Markdown => diff.to_markdown(),
+            };
+            println!("{rendered}");
+
+            if fail_on_regression && diff.regressed {
+                Ok(ExitCode::from(1))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+
+        Commands::Init { dir, rmcp, force } => {
+            fs::create_dir_all(&dir).map_err(|e| {
+                CliErr::new(
+                    "IO_ERROR",
+                    format!("failed to create '{}': {e}", dir.display()),
+                    "Verify directory write permissions.",
+                )
+            })?;
+            let mut created = Vec::new();
+            let cfg_path = dir.join(".mcp-vol.json");
+            if force || !cfg_path.exists() {
+                let default_cfg =
+                    serde_json::to_string_pretty(&AuditConfig::default()).map_err(|e| {
+                        CliErr::new(
+                            "SERIALIZE_ERROR",
+                            e.to_string(),
+                            "Config serialization failed.",
+                        )
+                    })?;
+                fs::write(&cfg_path, format!("{default_cfg}\n")).map_err(|e| {
+                    CliErr::new(
+                        "IO_ERROR",
+                        format!("failed to write '{}': {e}", cfg_path.display()),
+                        "Verify write permissions or pass `--force`.",
+                    )
+                })?;
+                created.push(cfg_path.to_string_lossy().to_string());
+            }
+
+            if rmcp {
+                let tests_dir = dir.join("tests");
+                fs::create_dir_all(&tests_dir).map_err(|e| {
+                    CliErr::new(
+                        "IO_ERROR",
+                        format!("failed to create '{}': {e}", tests_dir.display()),
+                        "Verify write permissions.",
+                    )
+                })?;
+                let test_path = tests_dir.join("mcp_vol_gate.rs");
+                if force || !test_path.exists() {
+                    let stub = r#"//! Deterministic MCP tool-selection CI gate powered by `mcp-vol`.
+//! Add `mcp-vol = { version = "0.1", features = ["rmcp"] }` under `[dev-dependencies]`.
+use mcp_vol::prelude::*;
+
+#[test]
+fn mcp_tools_are_agent_ready() {
+    // Replace with your server's `Vec<rmcp::model::Tool>` builder:
+    let tools: Vec<rmcp::model::Tool> = Vec::new();
+    assert_rmcp_tools_clean(&tools);
+}
+"#;
+                    fs::write(&test_path, stub).map_err(|e| {
+                        CliErr::new(
+                            "IO_ERROR",
+                            format!("failed to write '{}': {e}", test_path.display()),
+                            "Verify write permissions.",
+                        )
+                    })?;
+                    created.push(test_path.to_string_lossy().to_string());
+                }
+            }
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "initialized": true,
+                    "created_files": created,
+                    "next_step": "Run `mcp-vol scan ./src --format text` or `mcp-vol check --stdio \"<cmd>\" --compact`."
+                }))
+                .unwrap_or_else(|_| "{}".into())
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Schema { target } => {
+            let schema = json_schema_for(target.into());
+            let out = serde_json::to_string_pretty(&schema).map_err(|e| {
+                CliErr::new(
+                    "SERIALIZE_ERROR",
+                    e.to_string(),
+                    "Schema serialization failed.",
+                )
+            })?;
+            println!("{out}");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Rules { format } => {
+            let rules = all_rules();
+            match format {
+                RulesFormat::Json => {
+                    let out = serde_json::to_string_pretty(&rules).map_err(|e| {
+                        CliErr::new(
+                            "SERIALIZE_ERROR",
+                            e.to_string(),
+                            "Rule list serialization failed.",
+                        )
+                    })?;
+                    println!("{out}");
+                }
+                RulesFormat::Text => {
+                    for r in rules {
+                        println!(
+                            "{} [{}] ({}) — {}\n  fix: {}",
+                            r.code,
+                            r.default_severity.as_str().to_uppercase(),
+                            r.dimension,
+                            r.summary,
+                            r.remediation
+                        );
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Mcp => {
+            mcp_server::run_mcp_server().map_err(|e| {
+                CliErr::new(
+                    "MCP_SERVER_ERROR",
+                    e,
+                    "Ensure the client speaks line-delimited JSON-RPC 2.0 over stdio.",
+                )
+            })?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn render_audit_and_exit(
+    catalog: &Catalog,
+    cfg: AuditConfig,
+    format: OutputFormat,
+    compact: bool,
+    max_findings: Option<usize>,
+) -> Result<ExitCode, CliErr> {
+    let full_report = Auditor::new(cfg).audit(catalog);
+    let passed = full_report.passed();
+    let report = match max_findings {
+        Some(limit) => full_report.with_max_findings(limit),
+        None => full_report,
+    };
+
+    let rendered = match format {
+        OutputFormat::Json => if compact {
+            report.to_json_compact()
+        } else {
+            report.to_json_pretty()
+        }
+        .map_err(|e| {
+            CliErr::new(
+                "SERIALIZE_ERROR",
+                e.to_string(),
+                "Report serialization failed.",
+            )
+        })?,
+        OutputFormat::Text => report.to_text(),
+        OutputFormat::Markdown => report.to_markdown(),
+        OutputFormat::Sarif => report.to_sarif_json().map_err(|e| {
+            CliErr::new(
+                "SERIALIZE_ERROR",
+                e.to_string(),
+                "SARIF serialization failed.",
+            )
+        })?,
+    };
+    println!("{rendered}");
+
+    if passed {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn load_eval_suite(path: &Path) -> Result<EvalSuite, CliErr> {
+    let suite_raw = fs::read_to_string(path).map_err(|e| {
+        CliErr::new(
+            "IO_ERROR",
+            format!("failed to read suite '{}': {e}", path.display()),
+            "Verify the `--suite` path points to a valid JSON array or `{\"cases\":[...]}` file.",
+        )
+    })?;
+    EvalSuite::from_json(&suite_raw).map_err(|e| {
+        CliErr::new(
+            "INVALID_EVAL_SUITE",
+            e.to_string(),
+            "Each eval case requires `id`, `query`, and `expected_tool` string fields.",
+        )
+    })
+}
+
+fn load_config(explicit: Option<&Path>) -> Result<AuditConfig, CliErr> {
+    let candidate = match explicit {
+        Some(p) => Some(p.to_path_buf()),
+        None => {
+            let default_path = PathBuf::from(".mcp-vol.json");
+            if default_path.exists() {
+                Some(default_path)
+            } else {
+                None
+            }
+        }
+    };
+    let Some(path) = candidate else {
+        return Ok(AuditConfig::default());
+    };
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        CliErr::new(
+            "CONFIG_IO_ERROR",
+            format!("failed to read config '{}': {e}", path.display()),
+            "Verify the `--config` path exists or run `mcp-vol schema config` for the schema.",
+        )
+    })?;
+    serde_json::from_str(&raw).map_err(|e| {
+        CliErr::new(
+            "INVALID_CONFIG",
+            format!("invalid JSON config '{}': {e}", path.display()),
+            "Run `mcp-vol schema config` to inspect all valid `.mcp-vol.json` fields.",
+        )
+    })
+}
+
+fn load_catalog(
+    file: Option<&PathBuf>,
+    stdio: Option<&str>,
+    http: Option<&str>,
+    timeout: Duration,
+) -> Result<Catalog, CliErr> {
+    let count =
+        usize::from(file.is_some()) + usize::from(stdio.is_some()) + usize::from(http.is_some());
+    if count > 1 {
+        return Err(CliErr::new(
+            "INVALID_ARGS",
+            "provide only one catalog source: a JSON file path, `--stdio`, or `--http`",
+            "Remove extra source arguments so exactly one catalog source is specified.",
+        ));
+    }
+
+    if let Some(cmd) = stdio {
+        return stdio_client::fetch_catalog_over_stdio(cmd, timeout).map_err(|e| {
+            let code = if e.contains("timed out") {
+                "STDIO_TIMEOUT"
+            } else {
+                "STDIO_ERROR"
+            };
+            CliErr::new(
+                code,
+                e,
+                "Verify the MCP server command starts cleanly over stdio, or increase `--timeout-secs`.",
+            )
+        });
+    }
+
+    if let Some(url) = http {
+        return http_client::fetch_catalog_over_http(url, timeout).map_err(|e| {
+            CliErr::new(
+                "HTTP_ERROR",
+                e,
+                "Verify the local Streamable HTTP MCP server is listening on `http://<host>:<port>/<path>`.",
+            )
+        });
+    }
+
+    if let Some(path) = file {
+        let raw = if path.as_os_str() == "-" {
+            let mut buf = String::new();
+            io::stdin().read_to_string(&mut buf).map_err(|e| {
+                CliErr::new(
+                    "IO_ERROR",
+                    format!("failed to read stdin: {e}"),
+                    "Pipe a valid MCP `tools/list` JSON document into stdin.",
+                )
+            })?;
+            buf
+        } else {
+            fs::read_to_string(path).map_err(|e| {
+                CliErr::new(
+                    "IO_ERROR",
+                    format!("failed to read '{}': {e}", path.display()),
+                    "Pass an existing JSON file path, `-` for stdin, `--stdio \"<cmd>\"`, or `--http \"http://...\"`.",
+                )
+            })?
+        };
+        return Catalog::from_mcp_json(&raw).map_err(|e| {
+            CliErr::new(
+                "INVALID_CATALOG_JSON",
+                e.to_string(),
+                "Expected a JSON array `[...]`, `{\"tools\":[...]}`, or JSON-RPC `{\"result\":{\"tools\":[...]}}`.",
+            )
+        });
+    }
+
+    Err(CliErr::new(
+        "MISSING_INPUT",
+        "provide a tools JSON file path (`-` for stdin), `--stdio \"<cmd>\"`, or `--http \"http://...\"`",
+        "Example: `mcp-vol check tools.json` or `mcp-vol check --stdio \"npx -y @modelcontextprotocol/server-memory\"`.",
+    ))
+}

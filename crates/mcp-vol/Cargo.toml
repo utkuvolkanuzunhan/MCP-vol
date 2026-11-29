@@ -1,0 +1,30 @@
+[package]
+name = "mcp-vol"
+description = "Zero-LLM, deterministic MCP tool linter (24 rules), static Rust/TS/Python scanner, multi-server composer, RFC 6902 patcher, and pre-indexed BM25 eval harness for rmcp and AI agents."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[features]
+default = ["sarif"]
+sarif = []
+rmcp = ["dep:rmcp"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rmcp = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[[example]]
+name = "rmcp_ci_gate"
+required-features = ["rmcp"]

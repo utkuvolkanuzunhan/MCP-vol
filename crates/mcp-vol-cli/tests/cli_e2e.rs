@@ -1,0 +1,734 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+use serde_json::{json, Value};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_mcp-vol")
+}
+
+#[test]
+fn self_audit_over_live_stdio_scores_perfect_5() {
+    let cmd_str = format!("{} mcp", bin());
+    let output = Command::new(bin())
+        .args(["check", "--stdio", &cmd_str, "--fail-on", "info"])
+        .output()
+        .expect("run mcp-vol check --stdio");
+
+    assert!(
+        output.status.success(),
+        "self-audit failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let report: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(report["summary"]["passed"], true);
+    assert_eq!(report["summary"]["tool_count"], 7);
+    assert_eq!(report["summary"]["overall_score"], 5.0);
+    assert_eq!(report["summary"]["tier"], "A");
+    assert_eq!(report["summary"]["error_count"], 0);
+    assert_eq!(report["summary"]["warning_count"], 0);
+    assert_eq!(report["summary"]["info_count"], 0);
+}
+
+#[test]
+fn mcp_server_handles_all_seven_tool_calls() {
+    let mut child = Command::new(bin())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp-vol mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let mut rpc = |req: Value| -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("JSON-RPC response")
+    };
+
+    let init = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0.1" } }
+    }));
+    assert_eq!(init["result"]["serverInfo"]["name"], "mcp-vol");
+
+    // 1) get_vol_rule_catalog
+    let rules = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "get_vol_rule_catalog", "arguments": {} }
+    }));
+    assert_eq!(rules["result"]["isError"], false);
+    assert_eq!(rules["result"]["structuredContent"]["rule_count"], 24);
+
+    // 2) audit_mcp_tools
+    let sample_catalog = r#"{"tools":[{"name":"search","description":"Search docs","inputSchema":{"type":"object","properties":{"q":{"type":"string"}}}},{"name":"find_docs","description":"Find docs","inputSchema":{"type":"object","properties":{"q":{"type":"string"}}}}]}"#;
+    let audit = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": { "name": "audit_mcp_tools", "arguments": { "catalog_json": sample_catalog } }
+    }));
+    assert_eq!(audit["result"]["isError"], false);
+    assert_eq!(
+        audit["result"]["structuredContent"]["summary"]["passed"],
+        false
+    );
+
+    // 3) generate_repair_plan
+    let plan = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": { "name": "generate_repair_plan", "arguments": { "catalog_json": sample_catalog } }
+    }));
+    assert_eq!(plan["result"]["isError"], false);
+    assert_eq!(plan["result"]["structuredContent"]["tools_to_fix"], 2);
+
+    // 4) suggest_tool_patches
+    let patches = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": { "name": "suggest_tool_patches", "arguments": { "catalog_json": sample_catalog } }
+    }));
+    assert_eq!(patches["result"]["isError"], false);
+    assert!(
+        patches["result"]["structuredContent"]["patch_count"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+
+    // 5) detect_tool_collisions
+    let collisions = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": { "name": "detect_tool_collisions", "arguments": { "catalog_json": sample_catalog } }
+    }));
+    assert_eq!(collisions["result"]["isError"], false);
+    assert!(!collisions["result"]["structuredContent"]["collisions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // 6) benchmark_tool_routing (hybrid ranker)
+    let suite_json = r#"[{"id":"c1","query":"find docs","expected_tool":"find_docs"}]"#;
+    let bench = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "benchmark_tool_routing",
+            "arguments": {
+                "catalog_json": sample_catalog,
+                "eval_suite_json": suite_json,
+                "ranker": "hybrid",
+                "top_k": 2
+            }
+        }
+    }));
+    assert_eq!(bench["result"]["isError"], false);
+    assert_eq!(bench["result"]["structuredContent"]["total_cases"], 1);
+
+    // 7) compose_mcp_catalogs
+    let servers_json = serde_json::to_string(&json!({
+        "github": [{"name": "create_issue", "description": "Creates a GitHub issue and returns JSON.", "inputSchema": {"type": "object"}}],
+        "gitlab": [{"name": "create_issue", "description": "Creates a GitLab issue and returns JSON.", "inputSchema": {"type": "object"}}]
+    }))
+    .unwrap();
+    let composed = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+            "name": "compose_mcp_catalogs",
+            "arguments": { "servers_json": servers_json }
+        }
+    }));
+    assert_eq!(composed["result"]["isError"], false);
+    assert_eq!(
+        composed["result"]["structuredContent"]["cross_server_exact_duplicates"],
+        1
+    );
+
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn cli_check_sarif_markdown_plan_eval_diff_and_rules_work() {
+    let rules_out = Command::new(bin())
+        .args(["rules", "--format", "json"])
+        .output()
+        .expect("run mcp-vol rules");
+    assert!(rules_out.status.success());
+    let rules: Value = serde_json::from_slice(&rules_out.stdout).unwrap();
+    assert_eq!(rules.as_array().unwrap().len(), 24);
+
+    // SARIF via stdin
+    let mut child = Command::new(bin())
+        .args(["check", "-", "--format", "sarif"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run mcp-vol check -");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"[{"name":"broken","inputSchema":{"type":"object"}}]"#)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let sarif: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "VOL001");
+
+    // Plan + Markdown output via temp files
+    let tmp = std::env::temp_dir().join("mcp_vol_cli_e2e");
+    let _ = fs::create_dir_all(&tmp);
+    let base_tools = tmp.join("base.json");
+    let curr_tools = tmp.join("curr.json");
+    let base_rep = tmp.join("base_rep.json");
+    let curr_rep = tmp.join("curr_rep.json");
+    let suite_file = tmp.join("suite.json");
+
+    fs::write(
+        &base_tools,
+        r#"[{"name":"get_status","description":"Reads cluster health status from memory.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}]"#,
+    )
+    .unwrap();
+    fs::write(
+        &curr_tools,
+        r#"[{"name":"get_status","inputSchema":{"type":"object"}}]"#,
+    )
+    .unwrap();
+    fs::write(
+        &suite_file,
+        r#"[{"id":"q1","query":"cluster health status","expected_tool":"get_status"}]"#,
+    )
+    .unwrap();
+
+    // Plan command
+    let plan_out = Command::new(bin())
+        .args(["plan", curr_tools.to_str().unwrap(), "--format", "markdown"])
+        .output()
+        .unwrap();
+    assert!(plan_out.status.success());
+    assert!(String::from_utf8_lossy(&plan_out.stdout).contains("Prioritized Repair Plan"));
+
+    // Eval with --ranker hybrid --format markdown
+    let eval_out = Command::new(bin())
+        .args([
+            "eval",
+            "--tools",
+            base_tools.to_str().unwrap(),
+            "--suite",
+            suite_file.to_str().unwrap(),
+            "--ranker",
+            "hybrid",
+            "--min-top1",
+            "1.0",
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .unwrap();
+    assert!(eval_out.status.success());
+    assert!(String::from_utf8_lossy(&eval_out.stdout).contains("100.0%"));
+
+    // Generate reports and run `mcp-vol diff --fail-on-regression`
+    let b = Command::new(bin())
+        .args(["check", base_tools.to_str().unwrap(), "--fail-on", "none"])
+        .output()
+        .unwrap();
+    let c = Command::new(bin())
+        .args(["check", curr_tools.to_str().unwrap(), "--fail-on", "none"])
+        .output()
+        .unwrap();
+    fs::write(&base_rep, &b.stdout).unwrap();
+    fs::write(&curr_rep, &c.stdout).unwrap();
+
+    let diff_out = Command::new(bin())
+        .args([
+            "diff",
+            base_rep.to_str().unwrap(),
+            curr_rep.to_str().unwrap(),
+            "--fail-on-regression",
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(diff_out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&diff_out.stdout).contains("REGRESSED"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_patch_schema_compact_max_findings_and_json_errors() {
+    // 1) `mcp-vol schema` for every target
+    for target in [
+        "audit", "eval", "diff", "plan", "patch", "apply", "compose", "scan", "compare", "config",
+    ] {
+        let out = Command::new(bin())
+            .args(["schema", target])
+            .output()
+            .expect("run mcp-vol schema");
+        assert!(out.status.success(), "schema {target} failed");
+        let val: Value = serde_json::from_slice(&out.stdout).expect("valid schema JSON");
+        assert_eq!(
+            val["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+    }
+
+    // 2) `mcp-vol check --compact --max-findings 1` via stdin
+    let broken_payload = br#"[{"name":"delete_all","description":"Deletes all rows.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}}},"outputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false}}]"#;
+    let mut check_child = Command::new(bin())
+        .args(["check", "-", "--compact", "--max-findings", "1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn check --compact");
+    check_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(broken_payload)
+        .unwrap();
+    let check_out = check_child.wait_with_output().unwrap();
+    assert_eq!(check_out.status.code(), Some(1));
+    let compact_str = String::from_utf8(check_out.stdout).unwrap();
+    assert_eq!(
+        compact_str.trim().lines().count(),
+        1,
+        "compact JSON must be single-line"
+    );
+    let check_json: Value = serde_json::from_str(&compact_str).unwrap();
+    assert_eq!(check_json["findings"].as_array().unwrap().len(), 1);
+    assert!(check_json["summary"]["error_count"].as_u64().unwrap() >= 2);
+
+    // 3) `mcp-vol patch --compact` via stdin
+    let mut patch_child = Command::new(bin())
+        .args(["patch", "-", "--compact"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn patch --compact");
+    patch_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(broken_payload)
+        .unwrap();
+    let patch_out = patch_child.wait_with_output().unwrap();
+    assert!(patch_out.status.success());
+    let patch_str = String::from_utf8(patch_out.stdout).unwrap();
+    assert_eq!(patch_str.trim().lines().count(), 1);
+    let patch_json: Value = serde_json::from_str(&patch_str).unwrap();
+    assert!(patch_json["patch_count"].as_u64().unwrap() >= 2);
+
+    // 4) Structured JSON error envelope on stderr in JSON mode
+    let err_out = Command::new(bin())
+        .args(["check", "/nonexistent/mcp_vol_missing_catalog.json"])
+        .output()
+        .expect("run missing file check");
+    assert_eq!(err_out.status.code(), Some(2));
+    let err_json: Value = serde_json::from_slice(&err_out.stderr).expect("JSON stderr envelope");
+    assert_eq!(err_json["error"]["code"], "IO_ERROR");
+    assert!(!err_json["error"]["hint"].as_str().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_client_enforces_timeout_on_unresponsive_server() {
+    let output = Command::new(bin())
+        .args(["check", "--stdio", "sleep 10", "--timeout-secs", "1"])
+        .output()
+        .expect("run mcp-vol with timeout");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let err_json: Value = serde_json::from_str(&stderr)
+        .unwrap_or_else(|_| panic!("expected JSON error on stderr, got: {stderr}"));
+    assert_eq!(err_json["error"]["code"], "STDIO_TIMEOUT");
+    assert!(
+        err_json["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("timed out"),
+        "expected timeout diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn cli_fix_and_gen_eval_end_to_end() {
+    let tmp = std::env::temp_dir().join("mcp_vol_fix_gen_eval_e2e");
+    let _ = fs::create_dir_all(&tmp);
+    let tools_file = tmp.join("tools.json");
+    let suite_file = tmp.join("generated_suite.json");
+
+    fs::write(
+        &tools_file,
+        r#"{"tools":[{"name":"delete_cache","description":"Deletes build cache from disk.","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false}},{"name":"list_builds","description":"Lists recent build records.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project slug."}}}}]}"#,
+    )
+    .unwrap();
+
+    // 1) `mcp-vol fix --write` invalid on stdin -> structured JSON INVALID_ARGS
+    let bad_write = Command::new(bin())
+        .args(["fix", "-", "--write"])
+        .output()
+        .expect("run invalid fix --write");
+    assert_eq!(bad_write.status.code(), Some(2));
+    let bad_err: Value = serde_json::from_slice(&bad_write.stderr).unwrap();
+    assert_eq!(bad_err["error"]["code"], "INVALID_ARGS");
+
+    // 2) `mcp-vol fix --min-confidence medium --write --compact` repairs file in-place
+    let fix_out = Command::new(bin())
+        .args([
+            "fix",
+            tools_file.to_str().unwrap(),
+            "--min-confidence",
+            "medium",
+            "--write",
+            "--compact",
+        ])
+        .output()
+        .expect("run mcp-vol fix --write");
+    assert!(fix_out.status.success());
+    let fix_str = String::from_utf8(fix_out.stdout).unwrap();
+    assert_eq!(fix_str.trim().lines().count(), 1);
+    let fix_rep: Value = serde_json::from_str(&fix_str).unwrap();
+    assert_eq!(fix_rep["errors_before"], 1);
+    assert_eq!(fix_rep["errors_after"], 0);
+    assert!(fix_rep["score_after"].as_f64().unwrap() > fix_rep["score_before"].as_f64().unwrap());
+
+    // 3) Re-auditing the fixed file now passes with 0 errors
+    let recheck = Command::new(bin())
+        .args(["check", tools_file.to_str().unwrap(), "--fail-on", "error"])
+        .output()
+        .expect("recheck fixed file");
+    assert!(recheck.status.success());
+
+    // 4) `mcp-vol gen-eval --compact` synthesizes a runnable EvalSuite
+    let gen_out = Command::new(bin())
+        .args(["gen-eval", tools_file.to_str().unwrap(), "--compact"])
+        .output()
+        .expect("run mcp-vol gen-eval");
+    assert!(gen_out.status.success());
+    let gen_str = String::from_utf8(gen_out.stdout).unwrap();
+    assert_eq!(gen_str.trim().lines().count(), 1);
+    fs::write(&suite_file, &gen_str).unwrap();
+
+    let eval_out = Command::new(bin())
+        .args([
+            "eval",
+            "--tools",
+            tools_file.to_str().unwrap(),
+            "--suite",
+            suite_file.to_str().unwrap(),
+            "--min-top1",
+            "1.0",
+        ])
+        .output()
+        .expect("run eval on generated suite");
+    assert!(eval_out.status.success());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_scan_compose_explain_compare_rankers_adversarial_and_init_e2e() {
+    use std::path::PathBuf;
+
+    let tmp = std::env::temp_dir().join("mcp_vol_v01_powerhouse_e2e");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 1) `mcp-vol scan <dir> --format sarif` with buggy Rust + clean TS + clean Python
+    let src_dir = tmp.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        src_dir.join("tools.rs"),
+        r#"
+#[tool(description = "")]
+async fn missing_desc_rs() -> Result<String, String> { Ok(String::new()) }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("tools.ts"),
+        r#"
+server.registerTool("ts_ping", {
+  description: "Reads local service heartbeat and returns JSON status.",
+  inputSchema: z.object({})
+}, async () => ({}));
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("tools.py"),
+        r#"
+@mcp.tool()
+def py_ping():
+    """Reads Python worker heartbeat and returns JSON status."""
+    return {}
+"#,
+    )
+    .unwrap();
+
+    let scan_sarif = Command::new(bin())
+        .args(["scan", src_dir.to_str().unwrap(), "--format", "sarif"])
+        .output()
+        .expect("run mcp-vol scan --format sarif");
+    assert_eq!(scan_sarif.status.code(), Some(1));
+    let sarif: Value = serde_json::from_slice(&scan_sarif.stdout).expect("valid SARIF JSON");
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    let vol001 = results
+        .iter()
+        .find(|r| r["ruleId"] == "VOL001")
+        .expect("VOL001 in scan SARIF");
+    assert!(
+        vol001["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("tools.rs")
+    );
+    assert!(
+        vol001["locations"][0]["physicalLocation"]["region"]["startLine"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+
+    let scan_emit = Command::new(bin())
+        .args([
+            "scan",
+            src_dir.to_str().unwrap(),
+            "--emit-catalog",
+            "--compact",
+        ])
+        .output()
+        .expect("run mcp-vol scan --emit-catalog");
+    assert!(scan_emit.status.success());
+    let scan_json: Value = serde_json::from_slice(&scan_emit.stdout).unwrap();
+    assert_eq!(scan_json["files_scanned"], 3);
+    assert_eq!(scan_json["tools"].as_array().unwrap().len(), 3);
+
+    // 2) `mcp-vol compose` on real official github + gitlab benchmark catalogs (8 exact duplicates!)
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let gh = workspace_root.join("benchmarks/catalogs/github.json");
+    let gl = workspace_root.join("benchmarks/catalogs/gitlab.json");
+
+    let compose_json = Command::new(bin())
+        .args([
+            "compose",
+            "--server",
+            &format!("github={}", gh.display()),
+            "--server",
+            &format!("gitlab={}", gl.display()),
+            "--fail-on-duplicates",
+            "--compact",
+        ])
+        .output()
+        .expect("run mcp-vol compose");
+    assert_eq!(compose_json.status.code(), Some(1));
+    let comp: Value = serde_json::from_slice(&compose_json.stdout).unwrap();
+    assert_eq!(comp["cross_server_exact_duplicates"], 8);
+    assert_eq!(comp["exact_duplicates_if_namespaced"], 0);
+
+    let compose_md = Command::new(bin())
+        .args([
+            "compose",
+            "--server",
+            &format!("github={}", gh.display()),
+            "--server",
+            &format!("gitlab={}", gl.display()),
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .expect("run mcp-vol compose markdown");
+    assert!(compose_md.status.success());
+    assert!(String::from_utf8_lossy(&compose_md.stdout).contains("Multi-Server Composition"));
+
+    // 3) `mcp-vol explain` on real github catalog
+    let explain_out = Command::new(bin())
+        .args([
+            "explain",
+            "--tools",
+            gh.to_str().unwrap(),
+            "--query",
+            "create pull request review",
+            "--top-k",
+            "3",
+            "--compact",
+        ])
+        .output()
+        .expect("run mcp-vol explain");
+    assert!(explain_out.status.success());
+    let expl: Value = serde_json::from_slice(&explain_out.stdout).unwrap();
+    assert_eq!(expl["candidates"].as_array().unwrap().len(), 3);
+
+    // 4) `mcp-vol gen-eval --adversarial` + `mcp-vol compare-rankers`
+    let adv_out = Command::new(bin())
+        .args([
+            "gen-eval",
+            gh.to_str().unwrap(),
+            "--adversarial",
+            "--compact",
+        ])
+        .output()
+        .expect("run mcp-vol gen-eval --adversarial");
+    assert!(adv_out.status.success());
+    let adv_suite = tmp.join("adv_suite.json");
+    fs::write(&adv_suite, &adv_out.stdout).unwrap();
+
+    let cmp_out = Command::new(bin())
+        .args([
+            "compare-rankers",
+            "--tools",
+            gh.to_str().unwrap(),
+            "--suite",
+            adv_suite.to_str().unwrap(),
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .expect("run mcp-vol compare-rankers");
+    assert!(cmp_out.status.success());
+    let cmp_md = String::from_utf8_lossy(&cmp_out.stdout);
+    assert!(cmp_md.contains("Ranker Comparison"));
+    assert!(cmp_md.contains("NDCG@"));
+
+    // 5) `mcp-vol init --dir <tmp>/proj --rmcp`
+    let proj_dir = tmp.join("proj");
+    let init_out = Command::new(bin())
+        .args(["init", "--dir", proj_dir.to_str().unwrap(), "--rmcp"])
+        .output()
+        .expect("run mcp-vol init");
+    assert!(init_out.status.success());
+    assert!(proj_dir.join(".mcp-vol.json").exists());
+    assert!(proj_dir.join("tests/mcp_vol_gate.rs").exists());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_check_live_streamable_http_with_session_and_sse_framing() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral localhost port");
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = thread::spawn(move || {
+        // Expect 3 Streamable HTTP requests: initialize, notifications/initialized, tools/list
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if expected_total.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header_str = String::from_utf8_lossy(&raw[..pos]);
+                        let cl = header_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(pos + 4 + cl);
+                    }
+                }
+                if let Some(total) = expected_total {
+                    if raw.len() >= total {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&raw);
+
+            let response = if req.contains("\"initialize\"") {
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock-http","version":"0.1.0"}}}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else if req.contains("notifications/initialized") {
+                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                assert!(
+                    req.to_ascii_lowercase().contains("mcp-session-id: sess-42"),
+                    "expected Mcp-Session-Id propagation in tools/list request: {req}"
+                );
+                let sse_body = concat!(
+                    "event: message\r\n",
+                    "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"get_cluster_health\",\"description\":\"Reads local cluster health metrics from memory and returns a JSON status payload.\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}]}}\r\n\r\n"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                )
+            };
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let url = format!("http://{addr}/mcp");
+    let output = Command::new(bin())
+        .args(["check", "--http", &url, "--fail-on", "info"])
+        .output()
+        .expect("run mcp-vol check --http");
+
+    server_handle.join().unwrap();
+
+    assert!(
+        output.status.success(),
+        "HTTP check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("valid AuditReport JSON");
+    assert_eq!(report["summary"]["passed"], true);
+    assert_eq!(report["summary"]["tool_count"], 1);
+    assert_eq!(report["summary"]["overall_score"], 5.0);
+}

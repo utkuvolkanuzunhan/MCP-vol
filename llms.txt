@@ -1,0 +1,40 @@
+# mcp-vol
+
+> Zero-LLM, deterministic Rust library, CLI, and 7-tool stdio MCP server for auditing MCP tool definitions (`VOL001`–`VOL024`), zero-build static source scanning (Rust `rmcp`, TypeScript SDK/Zod, Python FastMCP) with SARIF `physicalLocation`, multi-server stack composition (`compose`), mechanical RFC 6902 auto-repair, LLM prompt-token/USD cost & prompt-cache drift diffing, and pre-indexed 39.6 µs/query `Bm25Index` + explainability + NDCG@k routing evaluation. Works natively with `rmcp` v3.12 (`features = ["rmcp"]`), live stdio, or local Streamable HTTP MCP servers.
+
+## Quickstart for AI Coding Agents
+
+- **Rust library (`Cargo.toml`):** `mcp-vol = { version = "0.1", features = ["rmcp"] }`
+- **One-line import:** `use mcp_vol::prelude::*;`
+- **One-line JSON audit:** `let report = mcp_vol::audit_json(tools_json)?;`
+- **One-line `rmcp` test gate:** `mcp_vol::assert_rmcp_tools_clean(&tools);`
+- **Zero-build static scan (Rust/TS/Python + SARIF `file:line:column`):** `mcp-vol scan ./src --format sarif`
+- **CLI audit (token-saving compact JSON, stdio or local HTTP):** `mcp-vol check --stdio "<cmd>" --compact --max-findings 20` or `mcp-vol check --http http://127.0.0.1:8080/mcp --compact`
+- **Multi-server stack composition:** `mcp-vol compose --server github=github.json --server gitlab=gitlab.json --fail-on-duplicates` or `mcp-vol compose --mcp-config ~/.cursor/mcp.json`
+- **Deterministic mechanical auto-fix (RFC 6902):** `mcp-vol fix tools.json --min-confidence medium --write`
+- **Mechanical RFC 6902 patches (read-only):** `mcp-vol patch --stdio "<cmd>" --compact`
+- **Baseline or adversarial eval generation & ranker comparison:** `mcp-vol gen-eval tools.json --adversarial > evals.json` and `mcp-vol compare-rankers --tools tools.json --suite evals.json --format markdown`
+- **Query ranking explainability:** `mcp-vol explain --tools tools.json --query "create pull request"`
+- **Project scaffolding:** `mcp-vol init --rmcp`
+- **Self-describing output schemas (10 targets):** `mcp-vol schema audit|eval|diff|plan|patch|apply|compose|scan|compare|config`
+- **Stdio MCP server (7 read-only tools, 5.00/5.00 self-audited):** `mcp-vol mcp`
+- **Install CLI:** `cargo binstall mcp-vol-cli` or `cargo install mcp-vol-cli`
+
+## Documentation
+
+- [Full Single-File Agent Reference](llms-full.txt): Complete API, `prelude`, all 24 `VOL001`–`VOL024` rules, all 16 CLI commands, exit codes, JSON error envelopes, 7 MCP server tools, and `rmcp` v3.12 examples.
+- [README](README.md): Overview, 16-server real-world benchmark table, multi-server composition results, CLI quick start, and GitHub Action setup.
+- [Agent Skill (`SKILL.md`)](skills/mcp-vol-audit/SKILL.md): Drop-in `agentskills.io` workflow for autonomous MCP tool self-healing loops.
+- [Agent Instructions (`AGENTS.md`)](AGENTS.md): Copy-paste self-audit protocol for MCP server repositories.
+- [Real-World Benchmark Report](benchmarks/REPORT.md): Reproducible 24-rule audits across 16 official MCP servers (115 tools), multi-server stack composition, 4-server NDCG@3 ranker comparison, and 1,000-tool 39.6 µs `Bm25Index` benchmark.
+
+## Examples
+
+- [Basic Audit Example](crates/mcp-vol/examples/basic_audit.rs): Minimal Rust catalog audit and RFC 6902 patch generation.
+- [Multi-Server Compose & Explain Example](crates/mcp-vol/examples/multi_server_compose.rs): Multi-server federation (`compose_catalogs`), `Bm25Index`, `explain_query`, and `compare_rankers`.
+- [Static Source Scan Example](crates/mcp-vol/examples/static_source_scan.rs): Zero-build Rust/TS/Python scanning with SARIF 2.1.0 `physicalLocation`.
+- [1,000-Tool BM25 Scale Benchmark](crates/mcp-vol/examples/bm25_scale_bench.rs): Reproducible 39.6 µs/query (495.6× speedup) `Bm25Index` release benchmark.
+- [Selection Evaluation Example](crates/mcp-vol/examples/selection_eval.rs): Benchmarking `Bm25Ranker`, `TfIdfRanker`, and `HybridRanker` on query suites.
+- [rmcp CI Gate Example](crates/mcp-vol/examples/rmcp_ci_gate.rs): Integrating `mcp-vol` directly with `rmcp::model::Tool`.
+- [Sample Config (`.mcp-vol.json`)](examples/mcp-vol.json): Persisted rule thresholds, disabled rules, and token pricing.
+- [GitHub Actions CI Workflow](examples/github_actions_ci.yml): Automated PR audit + SARIF 2.1.0 upload.

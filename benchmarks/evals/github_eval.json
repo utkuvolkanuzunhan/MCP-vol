@@ -1,0 +1,64 @@
+{
+  "cases": [
+    {
+      "id": "gh-01",
+      "query": "create or update a single file on a branch in a GitHub repository",
+      "expected_tool": "create_or_update_file"
+    },
+    {
+      "id": "gh-02",
+      "query": "search for GitHub repositories matching a query",
+      "expected_tool": "search_repositories"
+    },
+    {
+      "id": "gh-03",
+      "query": "create a brand new GitHub repository in my account",
+      "expected_tool": "create_repository"
+    },
+    {
+      "id": "gh-04",
+      "query": "read the contents of a file or directory from a GitHub repo",
+      "expected_tool": "get_file_contents"
+    },
+    {
+      "id": "gh-05",
+      "query": "push multiple files in a single GitHub commit",
+      "expected_tool": "push_files"
+    },
+    {
+      "id": "gh-06",
+      "query": "open a new issue in a GitHub repository",
+      "expected_tool": "create_issue"
+    },
+    {
+      "id": "gh-07",
+      "query": "open a new pull request from a head branch to base branch",
+      "expected_tool": "create_pull_request"
+    },
+    {
+      "id": "gh-08",
+      "query": "fork an upstream repository into my GitHub account",
+      "expected_tool": "fork_repository"
+    },
+    {
+      "id": "gh-09",
+      "query": "create a new git branch in a GitHub repository",
+      "expected_tool": "create_branch"
+    },
+    {
+      "id": "gh-10",
+      "query": "list recent commits on a branch in a GitHub repository",
+      "expected_tool": "list_commits"
+    },
+    {
+      "id": "gh-11",
+      "query": "search source code snippets across GitHub repositories",
+      "expected_tool": "search_code"
+    },
+    {
+      "id": "gh-12",
+      "query": "merge an approved pull request on GitHub",
+      "expected_tool": "merge_pull_request"
+    }
+  ]
+}

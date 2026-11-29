@@ -1,0 +1,75 @@
+{
+  "cases": [
+    {
+      "id": "fs-01",
+      "query": "read text contents of a UTF-8 file with optional head or tail lines",
+      "expected_tool": "read_text_file",
+      "acceptable_tools": ["read_file"]
+    },
+    {
+      "id": "fs-02",
+      "query": "read an image or audio file as base64 with MIME type",
+      "expected_tool": "read_media_file"
+    },
+    {
+      "id": "fs-03",
+      "query": "read several files at once in a single batch call",
+      "expected_tool": "read_multiple_files"
+    },
+    {
+      "id": "fs-04",
+      "query": "overwrite or create a new file with full content",
+      "expected_tool": "write_file"
+    },
+    {
+      "id": "fs-05",
+      "query": "append lines to the end of an existing log file",
+      "expected_tool": "append_file"
+    },
+    {
+      "id": "fs-06",
+      "query": "make line-based targeted edits to a text file with a git diff preview",
+      "expected_tool": "edit_file"
+    },
+    {
+      "id": "fs-07",
+      "query": "create a new nested directory folder",
+      "expected_tool": "create_directory"
+    },
+    {
+      "id": "fs-08",
+      "query": "list files and folders inside a directory sorted by file size to find largest files",
+      "expected_tool": "list_directory_with_sizes"
+    },
+    {
+      "id": "fs-09",
+      "query": "show recursive JSON tree of files and subdirectories",
+      "expected_tool": "directory_tree"
+    },
+    {
+      "id": "fs-10",
+      "query": "rename or move a file to another folder",
+      "expected_tool": "move_file"
+    },
+    {
+      "id": "fs-11",
+      "query": "copy a file to a backup destination without removing the original",
+      "expected_tool": "copy_file"
+    },
+    {
+      "id": "fs-12",
+      "query": "recursively search for files matching a glob pattern",
+      "expected_tool": "search_files"
+    },
+    {
+      "id": "fs-13",
+      "query": "get file size, permissions, and modification timestamp metadata",
+      "expected_tool": "get_file_info"
+    },
+    {
+      "id": "fs-14",
+      "query": "show which allowed directories this server can access",
+      "expected_tool": "list_allowed_directories"
+    }
+  ]
+}

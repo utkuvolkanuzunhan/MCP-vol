@@ -1,0 +1,14 @@
+{
+  "cases": [
+    {
+      "id": "find-markdown",
+      "query": "find docs about authentication setup",
+      "expected_tool": "find_docs"
+    },
+    {
+      "id": "purge-index",
+      "query": "delete the corrupted local search index",
+      "expected_tool": "delete_index"
+    }
+  ]
+}

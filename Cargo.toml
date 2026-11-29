@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mcp-vol",
+    "crates/mcp-vol-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+authors = ["Utku Volkan Uzunhan"]
+repository = "https://github.com/utkuvolkanuzunhan/MCP-vol"
+keywords = ["mcp", "rmcp", "linter", "bm25", "ai-agent"]
+categories = ["development-tools", "development-tools::testing", "text-processing"]
+
+[workspace.dependencies]
+mcp-vol = { version = "0.1.0", path = "crates/mcp-vol" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+clap = { version = "4.5", features = ["derive"] }
+rmcp = { version = "3.12", default-features = false }

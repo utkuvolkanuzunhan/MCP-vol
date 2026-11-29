@@ -1,0 +1,54 @@
+{
+  "cases": [
+    {
+      "id": "git-01",
+      "query": "show git working tree status",
+      "expected_tool": "git_status"
+    },
+    {
+      "id": "git-02",
+      "query": "show unstaged working directory changes",
+      "expected_tool": "git_diff_unstaged"
+    },
+    {
+      "id": "git-03",
+      "query": "show staged changes ready for commit",
+      "expected_tool": "git_diff_staged"
+    },
+    {
+      "id": "git-04",
+      "query": "record staged changes as a new git commit with message",
+      "expected_tool": "git_commit"
+    },
+    {
+      "id": "git-05",
+      "query": "stage files for the next commit with git add",
+      "expected_tool": "git_add"
+    },
+    {
+      "id": "git-06",
+      "query": "unstage all staged changes with git reset",
+      "expected_tool": "git_reset"
+    },
+    {
+      "id": "git-07",
+      "query": "show git commit log history",
+      "expected_tool": "git_log"
+    },
+    {
+      "id": "git-08",
+      "query": "create a new git branch from base",
+      "expected_tool": "git_create_branch"
+    },
+    {
+      "id": "git-09",
+      "query": "switch to another branch with git checkout",
+      "expected_tool": "git_checkout"
+    },
+    {
+      "id": "git-10",
+      "query": "show contents and diff of a specific commit hash",
+      "expected_tool": "git_show"
+    }
+  ]
+}

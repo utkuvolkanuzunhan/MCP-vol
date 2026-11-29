@@ -1,0 +1,34 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "mcp-vol",
+  "description": "Zero-LLM, deterministic Rust library, CLI, and 7-tool stdio MCP server for auditing MCP tools (24 rules VOL001-VOL024), zero-build Rust/TypeScript/Python static source scanning with SARIF physicalLocation, multi-server stack composition, RFC 6902 mechanical auto-fixing, and pre-indexed 39.6 us/query BM25/hybrid routing eval with native rmcp v3.12 support.",
+  "folders": [],
+  "excludeFolders": [
+    "target",
+    "benchmarks/catalogs",
+    ".github"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "CONTRIBUTING.md",
+    "SECURITY.md"
+  ],
+  "includeExtensions": [
+    ".rs",
+    ".txt"
+  ],
+  "rules": [
+    "Import common library types with a single line: `use mcp_vol::prelude::*;`.",
+    "Use `mcp_vol::audit_json(json)` or `mcp_vol::assert_catalog_clean(&catalog)` for minimal-boilerplate deterministic 24-rule audits (`VOL001`-`VOL024`).",
+    "Enable `features = [\"rmcp\"]` in Cargo.toml and call `mcp_vol::audit_rmcp(&tools)` or `mcp_vol::assert_rmcp_tools_clean(&tools)` for direct `rmcp::model::Tool` CI gates.",
+    "Use `scan_path(path)` or `scan_source_str(file_path, content, SourceLanguage::...)` (CLI: `mcp-vol scan ./src --format sarif`) for zero-build Rust (`rmcp`), TypeScript (SDK/Zod), and Python (FastMCP) extraction with SARIF 2.1.0 `physicalLocation`.",
+    "Use `compose_catalogs(&[(server, catalog)], &config)` and `parse_mcp_client_config(json)` (CLI: `mcp-vol compose`) to detect cross-server duplicates, simulate `<server>_` namespacing, and compute per-server token shares and deferral recommendations.",
+    "Use `suggest_patches(&catalog, &report)` or `apply_patches(&catalog, &config, PatchConfidence::High)` (CLI: `mcp-vol patch` / `mcp-vol fix`) to generate or idempotently apply RFC 6902 fixes for VOL006, VOL007, VOL016, VOL017, VOL018, VOL020, and VOL021.",
+    "Use `Bm25Index::build(&catalog)` for sub-millisecond (39.6 us/query at 1,000 tools) pre-indexed BM25 search, `explain_query` for per-term/per-field attribution, `EvalSuite::generate_adversarial` for hard sibling tests, and `compare_rankers` for side-by-side Top-1/Recall@k/MRR/NDCG@k tables.",
+    "Pass `--compact` and `--max-findings <N>` on `mcp-vol check` or `mcp-vol scan` to minimize context-window token usage when invoking the CLI from an agent.",
+    "Run `mcp-vol schema <audit|eval|diff|plan|patch|apply|compose|scan|compare|config>` or call `json_schema_for(SchemaTarget::...)` to inspect exact Draft 2020-12 JSON schemas.",
+    "Core crate `mcp-vol` has zero LLM, network, or async runtime dependencies by default (`serde`, `serde_json`, `thiserror` only); do not add HTTP or LLM clients to use it."
+  ]
+}

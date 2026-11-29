@@ -1,0 +1,254 @@
+{
+  "tools": [
+    {
+      "name": "create_entities",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name of the entity"
+          },
+          "entityType": {
+            "type": "string",
+            "description": "The type of the entity"
+          },
+          "observations": {
+            "type": "string",
+            "description": "An array of observation contents associated with the entity"
+          }
+        },
+        "required": [
+          "name",
+          "entityType",
+          "observations"
+        ]
+      },
+      "title": "Create Entities",
+      "description": "Create multiple new entities in the knowledge graph. An entity whose name already exists, or repeats an earlier entity in the same call, is skipped and its observations are not added; the result lists the skipped names in `skipped`. Use add_observations to add observations to an existing entity.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "create_relations",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "The name of the entity where the relation starts"
+          },
+          "to": {
+            "type": "string",
+            "description": "The name of the entity where the relation ends"
+          },
+          "relationType": {
+            "type": "string",
+            "description": "The type of the relation"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "relationType"
+        ]
+      },
+      "title": "Create Relations",
+      "description": "Create multiple new relations between entities in the knowledge graph. Relations should be in active voice",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "add_observations",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "observations": {
+            "type": "object",
+            "description": "The observations to add, grouped by entity. Each entity must already exist; an observation it already has is not added again"
+          }
+        },
+        "required": [
+          "observations"
+        ]
+      },
+      "title": "Add Observations",
+      "description": "Add new observations to existing entities in the knowledge graph",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "delete_entities",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entityNames": {
+            "type": "string",
+            "description": "An array of entity names to delete"
+          }
+        },
+        "required": [
+          "entityNames"
+        ]
+      },
+      "title": "Delete Entities",
+      "description": "Delete whole entities from the knowledge graph, together with every relation that points to or from them and all their observations. Use it only to remove an entity entirely; to remove a link between two entities and keep both, use delete_relations, and to remove facts from an entity, use delete_observations. Cannot be undone.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "delete_observations",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deletions": {
+            "type": "object",
+            "description": "The observations to delete, grouped by entity"
+          }
+        },
+        "required": [
+          "deletions"
+        ]
+      },
+      "title": "Delete Observations",
+      "description": "Delete specific observations from entities in the knowledge graph",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "delete_relations",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "The name of the entity where the relation starts"
+          },
+          "to": {
+            "type": "string",
+            "description": "The name of the entity where the relation ends"
+          },
+          "relationType": {
+            "type": "string",
+            "description": "The type of the relation"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "relationType"
+        ]
+      },
+      "title": "Delete Relations",
+      "description": "Delete specific relations (from, to, relationType) from the knowledge graph and keep the entities they connect. Each relation must match an existing one exactly on all three fields; if unsure, call open_nodes (or search_nodes) first to read the stored relationType. Use it to remove a link between two entities; to remove an entity itself, use delete_entities. Cannot be undone.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "read_graph",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entityTypes": {
+            "type": "array",
+            "description": "Return only entities whose entityType is one of these (exact match), and only the relations that touch one of them. Omit to return every entity."
+          },
+          "observationLimit": {
+            "type": "integer",
+            "description": "Return at most this many observations per entity (the first ones, in the order they were added) and add each entity's total as observationCount. Use 0 for names, types and counts only: a cheap overview of a large graph, after which open_nodes reads the entities you need in full. Omit to return every observation."
+          }
+        }
+      },
+      "title": "Read Graph",
+      "description": "Read the entire knowledge graph: every entity with its observations, and every relation. The result grows with the graph, so use this only when you need everything; prefer search_nodes to find entities by keyword and open_nodes to read entities whose names you know.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "search_nodes",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "The search query to match against entity names, types, and observation content"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Return at most this many matching entities (the first matches, in stored order), with the relations that touch them. Omit to return every match."
+          },
+          "observationLimit": {
+            "type": "integer",
+            "description": "Return at most this many observations per entity (the first ones, in the order they were added) and add each entity's total as observationCount. Use 0 for names, types and counts only: a cheap overview of a large graph, after which open_nodes reads the entities you need in full. Omit to return every observation."
+          }
+        },
+        "required": [
+          "query"
+        ]
+      },
+      "title": "Search Nodes",
+      "description": "Search the knowledge graph for entities whose name, type or observations contain the query (case-insensitive). Use this when you have a keyword, a topic or part of a name but not the exact entity names. Prefer open_nodes when you already know the exact names, and use read_graph only when you need the whole graph. Returns the matching entities and every relation that touches one of them.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "open_nodes",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "names": {
+            "type": "string",
+            "description": "An array of entity names to retrieve"
+          },
+          "observationLimit": {
+            "type": "integer",
+            "description": "Return at most this many observations per entity (the first ones, in the order they were added) and add each entity's total as observationCount. Use 0 for names, types and counts only: a cheap overview of a large graph, after which open_nodes reads the entities you need in full. Omit to return every observation."
+          }
+        },
+        "required": [
+          "names"
+        ]
+      },
+      "title": "Open Nodes",
+      "description": "Retrieve specific entities by their exact names, with every relation that touches one of them. Use this when you already know the names (from the conversation, or from an earlier search_nodes or read_graph result); it is the cheapest way to read entities you can name. Prefer search_nodes when you only have a keyword or part of a name. Names that do not exist are skipped.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    }
+  ]
+}

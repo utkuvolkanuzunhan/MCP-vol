@@ -1,0 +1,145 @@
+name: "mcp-vol Audit"
+description: "Zero-LLM deterministic MCP tool selection auditor, collision analyzer, and BM25/hybrid eval gate."
+branding:
+  icon: "check-circle"
+  color: "orange"
+
+inputs:
+  file:
+    description: "Path to an MCP tools/list JSON file (mutually exclusive with `stdio`, `http`, and `scan`)."
+    required: false
+    default: ""
+  stdio:
+    description: "Command to spawn a live stdio MCP server (mutually exclusive with `file`, `http`, and `scan`)."
+    required: false
+    default: ""
+  http:
+    description: "Local Streamable HTTP MCP endpoint URL (e.g. `http://127.0.0.1:8080/mcp`)."
+    required: false
+    default: ""
+  scan:
+    description: "Source file or directory to scan statically for Rust (`rmcp`), TypeScript, and Python MCP tools (emits SARIF `file:line:column` locations)."
+    required: false
+    default: ""
+  format:
+    description: "Output format (`json`, `text`, `markdown`, or `sarif`)."
+    required: false
+    default: "markdown"
+  fail-on:
+    description: "Minimum severity that fails the step (`error`, `warn`, `info`, `none`)."
+    required: false
+    default: "error"
+  timeout-secs:
+    description: "Timeout in seconds when using `stdio` or `http`."
+    required: false
+    default: "15"
+  sarif-output:
+    description: "Optional file path where a SARIF 2.1.0 report will also be written."
+    required: false
+    default: ""
+  version:
+    description: "mcp-vol-cli crate version to install (empty installs latest)."
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install mcp-vol CLI (prebuilt binary fast-path with cargo fallback)
+      shell: bash
+      run: |
+        if ! command -v mcp-vol >/dev/null 2>&1; then
+          INSTALL_DIR="$HOME/.local/bin"
+          mkdir -p "$INSTALL_DIR"
+          echo "$INSTALL_DIR" >> "$GITHUB_PATH"
+
+          TARGET=""
+          EXT="tar.gz"
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64) TARGET="x86_64-unknown-linux-gnu" ;;
+            Darwin-arm64) TARGET="aarch64-apple-darwin" ;;
+            Darwin-x86_64) TARGET="x86_64-apple-darwin" ;;
+            MINGW*-x86_64|MSYS*-x86_64) TARGET="x86_64-pc-windows-msvc"; EXT="zip" ;;
+          esac
+
+          TAG="latest"
+          if [ -n "${{ inputs.version }}" ]; then
+            TAG="v${{ inputs.version }}"
+          fi
+
+          DOWNLOADED=0
+          if [ -n "$TARGET" ]; then
+            if [ "$TAG" = "latest" ]; then
+              TAG="$(curl -fsSL https://api.github.com/repos/utkuvolkanuzunhan/MCP-vol/releases/latest | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+            fi
+            if [ -n "$TAG" ]; then
+              URL="https://github.com/utkuvolkanuzunhan/MCP-vol/releases/download/${TAG}/mcp-vol-${TAG}-${TARGET}.${EXT}"
+              TMP_ARCHIVE="$(mktemp)"
+              if curl -fsSL "$URL" -o "$TMP_ARCHIVE"; then
+                if [ "$EXT" = "tar.gz" ]; then
+                  tar -xzf "$TMP_ARCHIVE" -C "$INSTALL_DIR" mcp-vol
+                  chmod +x "$INSTALL_DIR/mcp-vol"
+                else
+                  unzip -oq "$TMP_ARCHIVE" mcp-vol.exe -d "$INSTALL_DIR"
+                fi
+                DOWNLOADED=1
+              fi
+              rm -f "$TMP_ARCHIVE"
+            fi
+          fi
+
+          if [ "$DOWNLOADED" -eq 0 ]; then
+            if ! command -v cargo >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+              export PATH="$HOME/.cargo/bin:$PATH"
+            fi
+            if [ -n "${{ inputs.version }}" ]; then
+              cargo install mcp-vol-cli --locked --version "${{ inputs.version }}"
+            else
+              cargo install mcp-vol-cli --locked
+            fi
+          fi
+        fi
+
+    - name: Run mcp-vol audit
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.scan }}" ]; then
+          ARGS=(scan "${{ inputs.scan }}" --format "${{ inputs.format }}" --fail-on "${{ inputs.fail-on }}")
+          if [ -n "${{ inputs.sarif-output }}" ]; then
+            mcp-vol scan "${{ inputs.scan }}" --format sarif --fail-on none > "${{ inputs.sarif-output }}"
+          fi
+        else
+          ARGS=(check --format "${{ inputs.format }}" --fail-on "${{ inputs.fail-on }}" --timeout-secs "${{ inputs.timeout-secs }}")
+          if [ -n "${{ inputs.stdio }}" ]; then
+            ARGS+=(--stdio "${{ inputs.stdio }}")
+          elif [ -n "${{ inputs.http }}" ]; then
+            ARGS+=(--http "${{ inputs.http }}")
+          elif [ -n "${{ inputs.file }}" ]; then
+            ARGS+=("${{ inputs.file }}")
+          else
+            echo "::error::Provide one of `scan`, `file`, `stdio`, or `http` input to mcp-vol action."
+            exit 2
+          fi
+
+          if [ -n "${{ inputs.sarif-output }}" ]; then
+            SARIF_ARGS=(check --format sarif --fail-on none --timeout-secs "${{ inputs.timeout-secs }}")
+            if [ -n "${{ inputs.stdio }}" ]; then
+              SARIF_ARGS+=(--stdio "${{ inputs.stdio }}")
+            elif [ -n "${{ inputs.http }}" ]; then
+              SARIF_ARGS+=(--http "${{ inputs.http }}")
+            else
+              SARIF_ARGS+=("${{ inputs.file }}")
+            fi
+            mcp-vol "${SARIF_ARGS[@]}" > "${{ inputs.sarif-output }}"
+          fi
+        fi
+
+        OUTPUT="$(mcp-vol "${ARGS[@]}")"
+        STATUS=$?
+        echo "$OUTPUT"
+        if [ "${{ inputs.format }}" = "markdown" ] && [ -n "$GITHUB_STEP_SUMMARY" ]; then
+          echo "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit $STATUS

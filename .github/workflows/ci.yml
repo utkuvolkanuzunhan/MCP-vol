@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Test, Clippy, Doctests & Self-Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check minimal features (--no-default-features)
+        run: cargo check -p mcp-vol --no-default-features
+
+      - name: Clippy (all targets, all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Test workspace (all features)
+        run: cargo test --workspace --all-features
+
+      - name: Rustdoc warning gate
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --all-features
+
+      - name: Validate AI discovery manifests
+        run: |
+          jq . server.json > /dev/null
+          jq . context7.json > /dev/null
+
+      - name: Run examples
+        run: |
+          cargo run -p mcp-vol --example basic_audit > /dev/null
+          cargo run -p mcp-vol --example selection_eval
+          cargo run -p mcp-vol --example rmcp_ci_gate --features rmcp
+          cargo run -p mcp-vol --example multi_server_compose
+          cargo run -p mcp-vol --example static_source_scan
+          cargo run -p mcp-vol --example bm25_scale_bench
+
+      - name: Self-audit mcp-vol MCP server over live stdio (must score 5.0/5.0)
+        run: |
+          cargo build --bin mcp-vol
+          ./target/debug/mcp-vol check --stdio "./target/debug/mcp-vol mcp" --fail-on info --format text

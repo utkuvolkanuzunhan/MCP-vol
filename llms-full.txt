@@ -1,0 +1,242 @@
+# mcp-vol — Complete Single-File Reference for AI Coding Agents
+
+> Zero-LLM, sub-millisecond deterministic MCP tool linter (24 rules `VOL001`–`VOL024`), zero-build Rust/TypeScript/Python static source scanner with SARIF `physicalLocation`, multi-server stack composer, recursive JSON Schema & structural integrity walker, sibling collision & TDQS shadowing analyzer, RFC 6902 mechanical auto-fixer, LLM token/USD & prompt-cache diff engine, and pre-indexed 39.6 µs/query `Bm25Index` + explainability + NDCG@k routing evaluation harness.
+>
+> Repository: https://github.com/utkuvolkanuzunhan/MCP-vol
+> Crates: `mcp-vol` (library, `#![deny(missing_docs)]`, 3 default deps: `serde`, `serde_json`, `thiserror`) and `mcp-vol-cli` (binary: `mcp-vol`)
+> License: `MIT OR Apache-2.0` | Rust MSRV: `1.82` | `rmcp` compatibility: `3.12` (`default-features = false`)
+
+---
+
+## 1. Cargo Setup & One-Line Facades
+
+```toml
+[dev-dependencies]
+mcp-vol = { version = "0.1", features = ["rmcp"] }
+```
+
+Default features of `mcp-vol`: `["sarif"]` (zero additional dependencies).
+Optional feature: `rmcp` (enables `Catalog::from_rmcp`, `audit_rmcp`, `assert_rmcp_tools_clean`, and `From<&rmcp::model::Tool> for ToolSpec`).
+
+### One-Line Import (`prelude`)
+
+```rust
+use mcp_vol::prelude::*;
+```
+
+Re-exports:
+`all_rules`, `apply_patches`, `assert_catalog_clean`, `audit_json`, `compare_rankers`, `compose_catalogs`, `diff_reports`, `explain_query`, `json_schema_for`, `parse_mcp_client_config`, `scan_path`, `scan_source_str`, `suggest_patches`, `ApplyReport`, `AuditConfig`, `AuditDiff`, `AuditReport`, `Auditor`, `Bm25Index`, `Bm25Ranker`, `Catalog`, `ComposeReport`, `Dimension`, `EvalCase`, `EvalReport`, `EvalSuite`, `Finding`, `HybridRanker`, `PatchConfidence`, `PatchSet`, `QueryExplanation`, `RankedTool`, `Ranker`, `RankerComparison`, `RepairPlan`, `SchemaTarget`, `Severity`, `SourceLanguage`, `SourceLocation`, `SourceScanReport`, `TfIdfRanker`, `Tier`, `ToolHints`, `ToolSpec` (plus `audit_rmcp`, `assert_rmcp_tools_clean` when `features = ["rmcp"]`).
+
+### Shortest Possible Rust Usage Patterns
+
+```rust
+use mcp_vol::prelude::*;
+
+// 1) Audit raw MCP JSON (`tools/list` envelope, `{"tools":[...]}`, or `[...]`)
+let report: AuditReport = audit_json(raw_json)?;
+assert!(report.passed());
+
+// 2) One-line `cargo test` assertion (panics with worst-tool-first Markdown RepairPlan)
+let catalog = Catalog::from_mcp_json(raw_json)?;
+assert_catalog_clean(&catalog);
+
+// 3) One-line `rmcp` v3.12 test gate (with `features = ["rmcp"]`)
+let tools: Vec<rmcp::model::Tool> = my_server_tools();
+assert_rmcp_tools_clean(&tools);
+let report = audit_rmcp(&tools);
+
+// 4) Zero-build static source scan across Rust (rmcp), TypeScript (SDK/Zod), and Python (FastMCP)
+let scan: SourceScanReport = scan_path(std::path::Path::new("./src"))?;
+let scan_report = Auditor::default().audit(&scan.to_catalog());
+// `scan_report.to_sarif_json()` automatically emits SARIF 2.1.0 `physicalLocation` (`file:line:column`)!
+
+// 5) Multi-server stack composition & namespace-prefix simulation
+let composed: ComposeReport = compose_catalogs(
+    &[("github".into(), gh_cat), ("gitlab".into(), gl_cat)],
+    &AuditConfig::default(),
+);
+// Also supports parsing Claude Desktop / Cursor / VS Code client configs:
+// let launches = parse_mcp_client_config(config_json)?;
+
+// 6) Compact JSON & bounded findings for agent context budgets
+let compact_json = report.with_max_findings(15).to_json_compact()?;
+
+// 7) Mechanical RFC 6902 patch suggestions & idempotent deterministic auto-fix
+let patches: PatchSet = suggest_patches(&catalog, &report);
+let (fixed_catalog, applied): (Catalog, ApplyReport) =
+    apply_patches(&catalog, &AuditConfig::default(), PatchConfidence::High);
+
+// 8) Pre-indexed 39.6 us/query Bm25Index, explainability, adversarial evals & ranker comparison
+let index = Bm25Index::build(&fixed_catalog);
+let hits = index.search("list open issues", 3);
+let explanation = explain_query(&fixed_catalog, "list open issues", Bm25Ranker::default(), 3);
+let adv_suite = EvalSuite::generate_adversarial(&fixed_catalog);
+let cmp = compare_rankers(
+    &adv_suite,
+    &fixed_catalog,
+    &[("bm25", &index), ("tfidf", &TfIdfRanker::default()), ("hybrid", &HybridRanker::default())],
+    3,
+);
+let schema_value = json_schema_for(SchemaTarget::ComposeReport);
+```
+
+---
+
+## 2. Configuration (`AuditConfig` & `.mcp-vol.json`)
+
+```rust
+let config = AuditConfig::default()
+    .with_collision_threshold(0.72)
+    .with_max_tool_tokens(250)
+    .with_max_catalog_tokens(15_000)
+    .with_fail_on(Some(Severity::Error))
+    .with_disabled_rules(["VOL013"])
+    .with_input_price_per_million(3.0);
+
+let report = Auditor::new(config).audit(&catalog);
+```
+
+Partial JSON config auto-loaded by CLI from `.mcp-vol.json` in CWD (or `--config <path>`):
+
+```json
+{
+  "collision_threshold": 0.72,
+  "sibling_disambiguation_threshold": 0.50,
+  "shadow_similarity_threshold": 0.30,
+  "max_tool_tokens": 250,
+  "max_catalog_tokens": 15000,
+  "fail_on": "error",
+  "disabled_rules": [],
+  "input_price_per_million_usd": 3.0,
+  "cached_price_per_million_usd": 0.3
+}
+```
+
+---
+
+## 3. Selection Evaluation Harness, Pre-Indexed `Bm25Index` & Pluggable `Ranker` Trait
+
+```rust
+pub trait Ranker: Send + Sync {
+    fn rank(&self, query: &str, catalog: &Catalog, top_k: usize) -> Vec<RankedTool>;
+}
+```
+
+Built-in zero-dependency rankers:
+- `Bm25Index::build(&catalog)` — Precomputed inverted Okapi BM25 index (**39.6 µs/query over 1,000 tools**, **495.6× faster** than stateless BM25; implements `Ranker` and directly usable for runtime `tools/search`).
+- `Bm25Ranker::default()` — Stateless field-weighted Okapi BM25 (`name > title > description > params`) with canonical verb/noun roots.
+- `TfIdfRanker::default()` — Catalog-scoped TF-IDF cosine ranker.
+- `HybridRanker::default()` — Reciprocal Rank Fusion (RRF, `k = 60.0`) fusing BM25 and TF-IDF.
+
+Metrics returned by `EvalReport`: `total_cases`, `top_k`, `top1_hits`, `top1_accuracy`, `topk_hits`, `recall_at_k`, `mrr`, `ndcg_at_k` (graded DCG: expected=2, acceptable=1), `per_tool_accuracy`, `confusion_matrix`, `failures`.
+
+---
+
+## 4. Prompt-Cache Diffing (`diff_reports`)
+
+```rust
+let diff: AuditDiff = diff_reports(&baseline_report, &current_report);
+// Wire-only ToolSpec::fingerprint() excludes source_location/source_server so moving code lines
+// never causes false cache-busting alerts.
+// Fields: score_delta, token_delta, session_cost_delta_usd, error_delta, warning_delta,
+// new_findings, resolved_findings, added_tools, removed_tools, modified_tools,
+// cache_busting_change, regressed
+```
+
+---
+
+## 5. All 24 Deterministic Rules (`VOL001`–`VOL024`)
+
+Scoring scale: `1.0–5.0` across 6 dimensions (`purpose_clarity`, `usage_guidelines`, `behavioral_transparency`, `parameter_semantics`, `conciseness`, `contextual_completeness`), 70/30 mean/worst-tool catalog rollup, Tiers `A` (≥4.5), `B` (≥3.5), `C` (≥2.5), `D` (≥1.5), `F` (<1.5).
+
+| Code | Default | Dimension | Patchable? | Description |
+|---|---|---|---|---|
+| `VOL001` | `error` | `purpose_clarity` | Prose | Missing or blank `description` (caps Purpose to 1.0) |
+| `VOL002` | `error` | `purpose_clarity` | Prose | Tautological description restating tool name/title |
+| `VOL003` | `warn` | `purpose_clarity` | Prose | Vague opening boilerplate (`handles`, `manages`, `helper for`) |
+| `VOL004` | `warn` | `usage_guidelines` | Prose | Multi-tool catalog (≥5 tools) omits when-to-use / exclusion cue |
+| `VOL005` | `warn` | `usage_guidelines` | Prose | Overlapping siblings (≥0.50 sim) do not name each other |
+| `VOL006` | `error` | `behavioral_transparency` | **Yes (High)** | `ToolAnnotations` contradict tool name or own-behavior prose (caps Behavior to 1.0) |
+| `VOL007` | `warn` | `behavioral_transparency` | **Yes (Medium)** | Missing `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint` |
+| `VOL008` | `warn` | `behavioral_transparency` | Prose | Mutating or open-world tool omits side-effect, auth, or limit disclosure |
+| `VOL009` | `error` | `parameter_semantics` | Prose | Parameter (recursive nested objects, array `items`, `$ref`s) lacks `description` |
+| `VOL010` | `warn` | `parameter_semantics` | Prose | Closed-set string param (`status`, `mode`, `format`, `sort`) lacks `enum`/`pattern` |
+| `VOL011` | `warn` | `parameter_semantics` | Prose | Opaque param name (`data`, `value`, `arg`) or missing date/regex format |
+| `VOL012` | `warn` | `conciseness` | Prose | Tool (>250 tokens) or catalog (>15,000 tokens) exceeds budget |
+| `VOL013` | `info` | `conciseness` | Prose | Prose duplicates parameter lists already in `inputSchema` |
+| `VOL014` | `error` | `contextual_completeness` | Prose | Exact duplicate tool name or similarity ≥0.72 |
+| `VOL015` | `warn` | `contextual_completeness` | Prose | Low-arg sibling shadows heavier filtered sibling (TDQS cost ratio) |
+| `VOL016` | `warn` | `contextual_completeness` | **Yes (High)** | Declared `outputSchema` is an empty `{"type":"object"}` stub |
+| `VOL017` | `warn` | `contextual_completeness` | **Yes (Medium)** | Violates SEP-986 charset or mixes `snake_case`/`camelCase`/`kebab-case` |
+| `VOL018` | `warn` | `behavioral_transparency` | **Yes (Medium)** | List/search/query tool lacks pagination/limit param and states no cap |
+| `VOL019` | `error` | `behavioral_transparency` | Prose | Hidden zero-width/BiDi Unicode, XML/HTML directives, or coercive routing overrides (caps Behavior to 1.0) |
+| `VOL020` | `error` | `parameter_semantics` | **Yes (High)** | Non-object root `inputSchema`, root `oneOf`/`anyOf`/`allOf`, or external/unresolvable `$ref` |
+| `VOL021` | `error` | `parameter_semantics` | **Yes (High)** | Dangling `required` entry, empty `enum: []`, or inverted min/max bounds |
+| `VOL022` | `warn` | `contextual_completeness` | Prose | `TODO`/`TBD`/`FIXME`/`{{...}}` placeholders or verbatim duplicate descriptions across distinct tools |
+| `VOL023` | `warn` | `conciseness` | Prose | Excessive schema complexity (>12 parameters or >4 nesting depth) |
+| `VOL024` | `info` | `behavioral_transparency` | Prose | Missing typed `outputSchema` and prose return/output contract |
+
+---
+
+## 6. CLI Commands, Flags, Exit Codes & Structured JSON Errors
+
+Install: `cargo binstall mcp-vol-cli` (prebuilt binary) or `cargo install mcp-vol-cli` (source).
+
+### All Subcommands
+
+- `mcp-vol check [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--format json|text|markdown|sarif] [--compact] [--max-findings N] [--fail-on error|warn|info|none] [--collision-threshold 0.72] [--max-tool-tokens 250] [--max-catalog-tokens 15000] [--disable VOL013]`
+- `mcp-vol scan <PATH> [--config path] [--format json|text|markdown|sarif] [--emit-catalog] [--compact] [--max-findings N] [--fail-on error|warn|info|none]`
+- `mcp-vol compose [--server name=path|stdio:cmd|http://url]... [--mcp-config path] [--timeout-secs 15] [--config path] [--format json|text|markdown] [--compact] [--fail-on-duplicates]`
+- `mcp-vol fix [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--min-confidence high|medium] [--write] [--compact]`
+- `mcp-vol patch [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--compact]`
+- `mcp-vol plan [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--config path] [--format markdown|json]`
+- `mcp-vol gen-eval [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--timeout-secs 15] [--adversarial] [--compact]`
+- `mcp-vol eval [--tools FILE | --stdio "<cmd>" | --http "http://..."] --suite SUITE.json [--ranker bm25|tfidf|hybrid] [--top-k 3] [--min-top1 0.9] [--min-recall 1.0] [--format json|text|markdown]`
+- `mcp-vol explain [--tools FILE | --stdio "<cmd>" | --http "http://..."] --query "<text>" [--top-k 5] [--format json|text] [--compact]`
+- `mcp-vol compare-rankers [--tools FILE | --stdio "<cmd>" | --http "http://..."] --suite SUITE.json [--top-k 3] [--format json|text|markdown] [--compact]`
+- `mcp-vol diff BASELINE.json CURRENT.json [--format json|text|markdown] [--fail-on-regression]`
+- `mcp-vol init [--dir .] [--rmcp] [--force]`
+- `mcp-vol schema [audit|eval|diff|plan|patch|apply|compose|scan|compare|config]`
+- `mcp-vol rules [--format json|text]`
+- `mcp-vol mcp`
+
+### Exit Codes
+
+- `0`: Passed audit/eval/diff/compose or metadata command succeeded.
+- `1`: Quality gate failed (findings ≥ `fail_on`, eval accuracy below `--min-top1`/`--min-recall`, `--fail-on-duplicates` found cross-server exact duplicates, or `--fail-on-regression` detected regression).
+- `2`: Usage, I/O, JSON parse, config, scan, `--http`, or `--stdio` transport/timeout error.
+
+### Structured JSON Error Envelope (stderr in JSON mode)
+
+```json
+{"error":{"code":"STDIO_TIMEOUT","message":"...","hint":"Verify the MCP server command starts cleanly over stdio, or increase `--timeout-secs`."}}
+```
+
+Error codes: `INVALID_ARGS`, `MISSING_INPUT`, `IO_ERROR`, `SCAN_IO_ERROR`, `CONFIG_IO_ERROR`, `INVALID_CONFIG`, `INVALID_MCP_CONFIG`, `INVALID_CATALOG_JSON`, `INVALID_EVAL_SUITE`, `INVALID_REPORT_JSON`, `STDIO_TIMEOUT`, `STDIO_ERROR`, `HTTP_ERROR`, `SERIALIZE_ERROR`, `MCP_SERVER_ERROR`.
+
+---
+
+## 7. Stdio MCP Server Mode (`mcp-vol mcp`)
+
+Register in Claude Code, Cursor, Windsurf, or Codex:
+
+```json
+{
+  "mcpServers": {
+    "mcp-vol": {
+      "command": "mcp-vol",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Exposes 7 read-only, deterministic, zero-network tools with full `outputSchema` and `ToolAnnotations` (self-audited at 5.00/5.00 Tier A):
+
+1. `audit_mcp_tools(catalog_json, collision_threshold?, max_tool_tokens?, fail_on?)`
+2. `generate_repair_plan(catalog_json, max_tool_tokens?)`
+3. `suggest_tool_patches(catalog_json)`
+4. `detect_tool_collisions(catalog_json, min_similarity?)`
+5. `compose_mcp_catalogs(servers_json, max_catalog_tokens?)`
+6. `benchmark_tool_routing(catalog_json, eval_suite_json, ranker?, top_k?)`
+7. `get_vol_rule_catalog(dimension_filter?)`

@@ -1,0 +1,11 @@
+{
+  "collision_threshold": 0.72,
+  "sibling_disambiguation_threshold": 0.50,
+  "shadow_similarity_threshold": 0.30,
+  "max_tool_tokens": 250,
+  "max_catalog_tokens": 15000,
+  "fail_on": "error",
+  "disabled_rules": [],
+  "input_price_per_million_usd": 3.0,
+  "cached_price_per_million_usd": 0.3
+}

@@ -1,0 +1,43 @@
+{
+  "tools": [
+    {
+      "name": "search",
+      "description": "Search docs",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string" },
+          "format": { "type": "string", "description": "Output format." }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "find_docs",
+      "description": "Find docs matching a query",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string" },
+          "start_date": { "type": "string", "description": "Filter start." }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "delete_index",
+      "description": "Permanently deletes the local search index from disk.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "index_name": { "type": "string", "description": "Name of the index to delete." }
+        },
+        "required": ["index_name"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
+    }
+  ]
+}
