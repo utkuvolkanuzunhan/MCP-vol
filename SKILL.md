@@ -5,7 +5,7 @@ description: Deterministically audit MCP tool definitions (24 rules VOL001-VOL02
 
 # MCP Tool Selection Audit (`mcp-vol`)
 
-Use `mcp-vol` (`cargo binstall mcp-vol-cli` or `cargo install mcp-vol-cli`) to catch tool-selection, schema-integrity, security-directive, and multi-server composition bugs before agents hit them in production.
+Use `mcp-vol` (`npx mcp-vol`, `uvx mcp-vol`, `cargo binstall mcp-vol-cli` or `cargo install mcp-vol-cli`) to catch tool-selection, schema-integrity, security-directive, and multi-server composition bugs before agents hit them in production.
 
 ## Workflow
 

@@ -24,6 +24,42 @@
           "description": "Starts mcp-vol as a read-only stdio MCP server exposing 7 auditing, composition, and routing tools."
         }
       ]
+    },
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "mcp-vol",
+      "version": "0.1.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "isRequired": true,
+          "description": "Starts mcp-vol as a read-only stdio MCP server exposing 7 auditing, composition, and routing tools."
+        }
+      ]
+    },
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "mcp-vol",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "isRequired": true,
+          "description": "Starts mcp-vol as a read-only stdio MCP server exposing 7 auditing, composition, and routing tools."
+        }
+      ]
     }
   ]
 }

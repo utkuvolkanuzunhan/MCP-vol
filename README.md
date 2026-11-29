@@ -22,9 +22,10 @@ It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with
 - **Tiny core:** 3 dependencies (`serde`, `serde_json`, `thiserror`). No LLM SDK, no async runtime, no HTTP client.
 
 ```bash
-cargo binstall mcp-vol-cli                      # or: cargo install mcp-vol-cli
-mcp-vol check tools.json --format text          # audit a tool catalog
-mcp-vol scan ./src --format sarif > mcp-vol.sarif   # scan source, no build needed
+npx mcp-vol check tools.json --format text           # Node: no install, no Rust toolchain
+uvx mcp-vol scan ./src --format text                 # Python: or `pipx run mcp-vol ...`
+cargo binstall mcp-vol-cli                           # Rust: or `cargo install mcp-vol-cli`
+mcp-vol scan ./src --format sarif > mcp-vol.sarif    # scan source, no build needed
 ```
 
 ```text
@@ -110,9 +111,19 @@ The [playground](https://utkuvolkanuzunhan.github.io/MCP-vol/) runs the same aud
 
 ### 1. CLI (Works with ANY MCP Server: Rust, TypeScript, Python, Go)
 
+Pick whichever package manager you already have. Every channel ships the same prebuilt native binary
+(Linux x64/arm64 static, macOS x64/arm64, Windows x64; `https://` support included):
+
+| You use | Run without installing | Install permanently |
+|---|---|---|
+| Node.js / npm | `npx mcp-vol <command>` | `npm install -g mcp-vol` |
+| Python (uv / pipx / pip) | `uvx mcp-vol <command>` or `pipx run mcp-vol <command>` | `uv tool install mcp-vol` / `pipx install mcp-vol` / `pip install mcp-vol` |
+| Rust / cargo | — | `cargo binstall mcp-vol-cli` (prebuilt) or `cargo install mcp-vol-cli` |
+| Anything else | — | Download an archive from [GitHub Releases](https://github.com/utkuvolkanuzunhan/MCP-vol/releases) |
+
+npm and PyPI packages are published from `v0.2.0` onwards.
+
 ```bash
-# Instant prebuilt binary via cargo-binstall (or compile via `cargo install mcp-vol-cli`)
-cargo binstall mcp-vol-cli
 
 # Bootstrap `.mcp-vol.json` (and optional `tests/mcp_vol_gate.rs` with `--rmcp`)
 mcp-vol init --rmcp
@@ -163,7 +174,7 @@ Downloads the prebuilt release binary in ~1 second (works natively in TypeScript
     sarif-output: mcp-vol.sarif
 ```
 
-**Remote / authenticated servers:** prebuilt release binaries (`cargo binstall`), the GitHub Action and the Docker image include `https://` support. From source it is an opt-in build feature (pure-Rust `rustls`; the default `cargo install` build stays dependency-free):
+**Remote / authenticated servers:** prebuilt binaries (npm, PyPI, GitHub Releases / `cargo binstall`), the GitHub Action and the Docker image include `https://` support. From source it is an opt-in build feature (pure-Rust `rustls`; the default `cargo install` build stays dependency-free):
 
 ```bash
 cargo install mcp-vol-cli --features https
@@ -171,7 +182,7 @@ MCP_TOKEN=... mcp-vol check --http https://mcp.example.com/mcp --bearer-token-en
 # Other schemes: --header "X-Api-Key: ..." (repeatable); private CAs: --ca-cert ca.pem
 ```
 
-**pre-commit:** with `mcp-vol` on `PATH` (`cargo binstall mcp-vol-cli`), add the static scan hook to `.pre-commit-config.yaml`:
+**pre-commit:** with `mcp-vol` on `PATH` (`pipx install mcp-vol`, `npm install -g mcp-vol` or `cargo binstall mcp-vol-cli`), add the static scan hook to `.pre-commit-config.yaml`:
 
 ```yaml
 - repo: https://github.com/utkuvolkanuzunhan/MCP-vol
@@ -222,6 +233,8 @@ fn rmcp_tools_pass_selection_audit() {
   }
 }
 ```
+
+Without a global install, use `"command": "npx", "args": ["-y", "mcp-vol", "mcp"]` or `"command": "uvx", "args": ["mcp-vol", "mcp"]`.
 
 A minimal distroless [`Dockerfile`](Dockerfile) (labeled with `io.modelcontextprotocol.server.name="io.github.utkuvolkanuzunhan/mcp-vol"`) is also included for containerized agent runtimes.
 
