@@ -1,0 +1,37 @@
+# pre-commit hooks for mcp-vol (https://pre-commit.com).
+#
+# The hooks call the `mcp-vol` binary from PATH (zero LLM calls, no server build, no network):
+#   cargo binstall mcp-vol-cli   # prebuilt release binary, ~1 s
+#   cargo install mcp-vol-cli    # from source
+#
+# Usage in your repository's `.pre-commit-config.yaml`:
+#   repos:
+#     - repo: https://github.com/utkuvolkanuzunhan/MCP-vol
+#       rev: v0.2.0
+#       hooks:
+#         - id: mcp-vol-scan
+#           args: ["./src", "--format", "text", "--fail-on", "error"]
+
+- id: mcp-vol-scan
+  name: mcp-vol scan (static MCP tool audit)
+  description: >-
+    Statically extracts MCP tool definitions from Rust (rmcp), TypeScript/JS (MCP SDK + Zod),
+    Python (FastMCP), and Go (mcp-go / go-sdk) sources and fails the commit on audit errors.
+  entry: mcp-vol scan
+  language: system
+  # `mcp-vol scan` takes one directory and walks it, so filenames are not forwarded;
+  # `files` only decides whether the hook runs for a given commit.
+  pass_filenames: false
+  files: \.(rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go)$
+  args: [".", "--format", "text", "--fail-on", "error"]
+
+- id: mcp-vol-check
+  name: mcp-vol check (MCP tools/list JSON catalog)
+  description: >-
+    Audits committed MCP `tools/list` JSON catalogs (one file per run) and fails on audit errors.
+    Opt-in: set `files:` to your catalog path, e.g. `files: ^tools\.json$`.
+  entry: mcp-vol check
+  language: system
+  files: ^$
+  require_serial: true
+  args: ["--format", "text", "--fail-on", "error"]

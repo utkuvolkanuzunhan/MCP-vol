@@ -85,7 +85,7 @@ enum Commands {
         disabled_rules: Vec<String>,
     },
 
-    /// Statically scan Rust (`rmcp`), TypeScript, and Python source files for MCP tools without compiling or running the server.
+    /// Statically scan Rust (`rmcp`), TypeScript, Python, and Go (`mcp-go` / go-sdk) source files for MCP tools without compiling or running the server.
     Scan {
         /// Source file or directory path to scan recursively.
         #[arg(default_value = ".")]

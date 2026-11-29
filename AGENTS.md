@@ -5,7 +5,7 @@
 
 ## MCP Tool Definition Self-Audit Loop
 
-Whenever you add, rename, or edit any MCP tool (`#[tool]`, `rmcp::model::Tool`, `server.registerTool`, `@mcp.tool()`, or JSON tool schemas):
+Whenever you add, rename, or edit any MCP tool (`#[tool]`, `rmcp::model::Tool`, `server.registerTool`, `@mcp.tool()`, Go `mcp.NewTool` / `mcp.AddTool`, or JSON tool schemas):
 
 1. Run a zero-build static source scan or live `mcp-vol check` with token-compact output:
    ```bash

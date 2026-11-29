@@ -460,7 +460,7 @@ fn cli_scan_compose_explain_compare_rankers_adversarial_and_init_e2e() {
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
 
-    // 1) `mcp-vol scan <dir> --format sarif` with buggy Rust + clean TS + clean Python
+    // 1) `mcp-vol scan <dir> --format sarif` with buggy Rust + clean TS + clean Python + clean Go
     let src_dir = tmp.join("src");
     fs::create_dir_all(&src_dir).unwrap();
     fs::write(
@@ -488,6 +488,18 @@ server.registerTool("ts_ping", {
 def py_ping():
     """Reads Python worker heartbeat and returns JSON status."""
     return {}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("tools.go"),
+        r#"package main
+
+var goPing = mcp.NewTool("go_ping",
+	mcp.WithDescription("Reads Go worker heartbeat and returns JSON status."),
+	mcp.WithReadOnlyHintAnnotation(true),
+	mcp.WithDestructiveHintAnnotation(false),
+)
 "#,
     )
     .unwrap();
@@ -527,8 +539,8 @@ def py_ping():
         .expect("run mcp-vol scan --emit-catalog");
     assert!(scan_emit.status.success());
     let scan_json: Value = serde_json::from_slice(&scan_emit.stdout).unwrap();
-    assert_eq!(scan_json["files_scanned"], 3);
-    assert_eq!(scan_json["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(scan_json["files_scanned"], 4);
+    assert_eq!(scan_json["tools"].as_array().unwrap().len(), 4);
 
     // 2) `mcp-vol compose` on real official github + gitlab benchmark catalogs (8 exact duplicates!)
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
