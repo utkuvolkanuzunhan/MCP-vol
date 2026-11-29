@@ -1055,3 +1055,109 @@ fn adversarial_stress_deep_nesting_cyclic_refs_giant_text_and_wire_fingerprint_s
     assert!(Catalog::from_mcp_json("   \n\t ").is_err());
     assert!(Catalog::from_mcp_json("{not json").is_err());
 }
+
+#[test]
+fn shared_ref_diamond_graph_is_audited_quickly_and_flagged_as_complex() {
+    // Each definition references the next one twice, so naive re-expansion of local `$ref`s
+    // would visit 2^40 nodes. The walker's node budget must keep this linear.
+    let mut defs = serde_json::Map::new();
+    let depth = 40;
+    for i in 0..depth {
+        defs.insert(
+            format!("D{i}"),
+            serde_json::json!({
+                "type": "object",
+                "allOf": [
+                    { "$ref": format!("#/$defs/D{}", i + 1) },
+                    { "$ref": format!("#/$defs/D{}", i + 1) }
+                ]
+            }),
+        );
+    }
+    defs.insert(
+        format!("D{depth}"),
+        serde_json::json!({
+            "type": "object",
+            "properties": { "leaf": { "type": "string", "description": "Leaf value." } }
+        }),
+    );
+    let input_schema = serde_json::json!({
+        "type": "object",
+        "properties": { "root": { "$ref": "#/$defs/D0", "description": "Root node." } },
+        "$defs": defs
+    });
+    let tool = mcp_vol::ToolSpec::new(
+        "diamond_tool",
+        Some("Returns a value computed from a nested definition graph."),
+        input_schema.as_object().unwrap().clone(),
+    );
+
+    let started = std::time::Instant::now();
+    let report = mcp_vol::Auditor::default().audit(&mcp_vol::Catalog::new([tool]));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "audit took {:?}",
+        started.elapsed()
+    );
+    let vol023 = report
+        .findings
+        .iter()
+        .find(|f| f.code == "VOL023")
+        .expect("pathological $ref graph must be reported as excessive complexity");
+    assert_eq!(vol023.evidence["ref_expansion_budget_exhausted"], true);
+}
+
+#[test]
+fn eval_scores_only_the_first_k_distinct_candidates_of_a_custom_ranker() {
+    use mcp_vol::{RankedTool, Ranker};
+
+    // A sloppy third-party ranker: ignores `top_k` and repeats a tool.
+    struct Sloppy;
+    impl Ranker for Sloppy {
+        fn rank(&self, _query: &str, _catalog: &Catalog, _top_k: usize) -> Vec<RankedTool> {
+            ["a", "a", "b", "c", "target"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| RankedTool {
+                    tool_name: (*name).to_string(),
+                    score: 10.0 - i as f32,
+                })
+                .collect()
+        }
+    }
+
+    let catalog =
+        Catalog::from_mcp_json(r#"[{"name":"a"},{"name":"b"},{"name":"c"},{"name":"target"}]"#)
+            .unwrap();
+    let suite = EvalSuite::new([EvalCase {
+        id: "c1".into(),
+        query: "anything".into(),
+        expected_tool: "target".into(),
+        acceptable_tools: vec!["target".into()],
+    }]);
+    // `target` is the 4th distinct tool, so it is outside the top 3.
+    let report = suite.run(&catalog, &Sloppy, 3);
+    assert_eq!(report.topk_hits, 0);
+    assert_eq!(report.recall_at_k, 0.0);
+    assert_eq!(report.mrr, 0.0);
+    assert!(report.failures[0].ranked_top_k.len() <= 3);
+
+    // A perfect ranking scores NDCG = 1.0 even when `acceptable_tools` repeats the primary tool.
+    let perfect = suite.run(
+        &catalog,
+        &{
+            struct Perfect;
+            impl Ranker for Perfect {
+                fn rank(&self, _q: &str, _c: &Catalog, _k: usize) -> Vec<RankedTool> {
+                    vec![RankedTool {
+                        tool_name: "target".into(),
+                        score: 1.0,
+                    }]
+                }
+            }
+            Perfect
+        },
+        3,
+    );
+    assert_eq!(perfect.ndcg_at_k, 1.0);
+}

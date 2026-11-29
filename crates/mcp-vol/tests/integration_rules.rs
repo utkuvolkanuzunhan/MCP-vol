@@ -731,3 +731,168 @@ fn vol024_detects_missing_return_contract_when_no_output_schema_or_cue() {
         .iter()
         .any(|f| f.code == "VOL024" && f.tool == "flush_rebuild"));
 }
+
+// Negative cases: each rule below must stay silent on a well-written tool, so a rule that
+// starts over-firing (a false positive) breaks the build instead of reaching users.
+
+fn codes_for(report: &mcp_vol::AuditReport, tool: &str) -> Vec<String> {
+    report
+        .findings
+        .iter()
+        .filter(|f| f.tool == tool)
+        .map(|f| f.code.clone())
+        .collect()
+}
+
+#[test]
+fn vol002_and_vol003_silent_on_specific_descriptions() {
+    let tool = ToolSpec::new(
+        "get_user",
+        Some("Returns the profile, email address, and roles of one user by numeric id."),
+        schema(json!({"type": "object"})),
+    )
+    .with_annotations(clean_hints());
+    let sync = ToolSpec::new(
+        "sync_records",
+        Some("Copies changed customer records from the CRM export into the local database."),
+        schema(json!({"type": "object"})),
+    )
+    .with_annotations(clean_hints());
+    let report = Auditor::default().audit(&Catalog::new([tool, sync]));
+    let codes: Vec<_> = report.findings.iter().map(|f| f.code.as_str()).collect();
+    assert!(!codes.contains(&"VOL002"), "{codes:?}");
+    assert!(!codes.contains(&"VOL003"), "{codes:?}");
+}
+
+#[test]
+fn vol004_silent_when_every_tool_states_when_to_use_it() {
+    let tools: Vec<ToolSpec> = (1..=5)
+        .map(|i| {
+            ToolSpec::new(
+                format!("fetch_metric_{i}"),
+                Some(format!(
+                    "Returns daily telemetry series #{i} from local storage. Use this when you need series #{i} only."
+                )),
+                schema(json!({"type": "object"})),
+            )
+            .with_annotations(clean_hints())
+        })
+        .collect();
+    let report = Auditor::default().audit(&Catalog::new(tools));
+    assert!(!report.findings.iter().any(|f| f.code == "VOL004"));
+}
+
+#[test]
+fn vol004_silent_below_five_tools() {
+    let tools: Vec<ToolSpec> = (1..=4)
+        .map(|i| {
+            ToolSpec::new(
+                format!("fetch_metric_{i}"),
+                Some(format!(
+                    "Returns daily telemetry series #{i} from local storage."
+                )),
+                schema(json!({"type": "object"})),
+            )
+            .with_annotations(clean_hints())
+        })
+        .collect();
+    let report = Auditor::default().audit(&Catalog::new(tools));
+    assert!(!report.findings.iter().any(|f| f.code == "VOL004"));
+}
+
+#[test]
+fn vol005_silent_when_siblings_name_each_other() {
+    let props = json!({
+        "type": "object",
+        "properties": {
+            "query": { "type": "string", "description": "Search query text." },
+            "limit": { "type": "integer", "description": "Maximum number of results." }
+        }
+    });
+    let docs = ToolSpec::new(
+        "search_docs",
+        Some("Searches project documentation pages and returns markdown snippets. For source code use search_code instead."),
+        schema(props.clone()),
+    )
+    .with_annotations(clean_hints());
+    let code = ToolSpec::new(
+        "search_code",
+        Some("Searches project source files and returns matching code lines. For documentation pages use search_docs instead."),
+        schema(props),
+    )
+    .with_annotations(clean_hints());
+    let report = Auditor::default().audit(&Catalog::new([docs, code]));
+    assert!(
+        !report.findings.iter().any(|f| f.code == "VOL005"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn vol008_silent_when_mutating_tool_discloses_its_effect() {
+    let tool = ToolSpec::new(
+        "delete_branch",
+        Some("Permanently deletes a remote git branch; this cannot be undone and requires push permission."),
+        schema(json!({
+            "type": "object",
+            "properties": { "branch": { "type": "string", "description": "Branch name to delete." } },
+            "required": ["branch"]
+        })),
+    )
+    .with_annotations(ToolHints {
+        title: None,
+        read_only_hint: Some(false),
+        destructive_hint: Some(true),
+        idempotent_hint: Some(true),
+        open_world_hint: Some(true),
+    });
+    let report = Auditor::default().audit(&Catalog::new([tool]));
+    assert!(!codes_for(&report, "delete_branch").contains(&"VOL008".to_string()));
+}
+
+#[test]
+fn vol015_silent_when_cheap_sibling_points_to_filtered_one() {
+    let cheap = ToolSpec::new(
+        "list_players",
+        Some("Returns all players in the league roster without filtering; for team or season filters use query_players_filtered."),
+        schema(json!({ "type": "object", "properties": {} })),
+    )
+    .with_annotations(clean_hints());
+    let expensive = ToolSpec::new(
+        "query_players_filtered",
+        Some("Queries players in the league roster filtered by team, role, season, and active status."),
+        schema(json!({
+            "type": "object",
+            "properties": {
+                "team": { "type": "string", "description": "Team code." },
+                "role": { "type": "string", "enum": ["forward", "guard", "center"], "description": "Position." },
+                "season": { "type": "integer", "description": "Season year." },
+                "active_only": { "type": "boolean", "description": "Only active players." }
+            },
+            "required": ["team", "season"]
+        })),
+    )
+    .with_annotations(clean_hints());
+    let report = Auditor::default().audit(&Catalog::new([cheap, expensive]));
+    assert!(!report.findings.iter().any(|f| f.code == "VOL015"));
+    assert_eq!(report.summary.shadowing_count, 0);
+}
+
+#[test]
+fn fix_hints_use_wire_annotation_names_not_rust_syntax() {
+    let tool = ToolSpec::new(
+        "delete_index",
+        Some("Permanently removes a search index from disk."),
+        schema(json!({"type": "object"})),
+    )
+    .with_annotations(ToolHints {
+        read_only_hint: Some(true),
+        ..Default::default()
+    });
+    let report = Auditor::default().audit(&Catalog::new([tool]));
+    for f in &report.findings {
+        assert!(!f.fix_hint.contains("Some("), "{}", f.fix_hint);
+        assert!(!f.fix_hint.contains("read_only_hint"), "{}", f.fix_hint);
+    }
+}
