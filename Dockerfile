@@ -6,7 +6,7 @@ COPY Cargo.toml ./
 COPY crates ./crates
 COPY README.md ./
 
-RUN cargo build --release --bin mcp-vol \
+RUN cargo build --release --bin mcp-vol --features https \
     && strip /src/target/release/mcp-vol
 
 FROM gcr.io/distroless/cc-debian12:nonroot

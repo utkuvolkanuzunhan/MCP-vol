@@ -17,6 +17,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -34,6 +35,9 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps --all-features
+
+      - name: Build browser playground (wasm32)
+        run: ./playground/build.sh _site
 
       - name: Validate AI discovery manifests
         run: |

@@ -1,0 +1,17 @@
+[package]
+name = "mcp-vol-wasm"
+description = "Dependency-free WebAssembly build of the mcp-vol auditor that powers the in-browser playground."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mcp-vol.workspace = true
+serde_json.workspace = true

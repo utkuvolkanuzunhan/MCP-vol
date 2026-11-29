@@ -1,0 +1,17 @@
+# Standalone example: NOT a workspace member and never built by CI, so `fastembed`
+# (ONNX Runtime + model downloads) stays out of mcp-vol's dependency tree.
+[package]
+name = "mcp-vol-fastembed-ranker"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Example: benchmark a local fastembed embedding ranker against mcp-vol's BM25 with the same EvalSuite."
+
+# Empty table detaches this crate from the parent workspace.
+[workspace]
+
+[dependencies]
+mcp-vol = { path = "../../crates/mcp-vol" }
+fastembed = "7"

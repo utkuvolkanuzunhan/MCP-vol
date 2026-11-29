@@ -5,3 +5,4 @@ Cargo.lock
 **/*.rs.bk
 *.swp
 .DS_Store
+_site/
