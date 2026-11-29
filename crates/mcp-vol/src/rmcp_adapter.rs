@@ -20,6 +20,7 @@ impl From<&rmcp::model::Tool> for ToolSpec {
             annotations,
             source_location: None,
             source_server: None,
+            unresolved: Vec::new(),
         }
     }
 }

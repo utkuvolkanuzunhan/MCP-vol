@@ -115,6 +115,15 @@ pub struct ToolSpec {
         skip_serializing_if = "Option::is_none"
     )]
     pub source_server: Option<String>,
+    /// Tool-relative JSON pointers (e.g. `/description`, `/annotations`,
+    /// `/inputSchema/properties/mode/enum`) that a static source scan found declared
+    /// but could not evaluate (a function call, an import from an unscanned file).
+    ///
+    /// Rules skip findings about these locations instead of reporting the value as
+    /// missing. Always empty for catalogs read from a live server or a JSON file.
+    /// Excluded from [`ToolSpec::fingerprint`] and token estimates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<String>,
 }
 
 impl ToolSpec {
@@ -134,7 +143,29 @@ impl ToolSpec {
             annotations: None,
             source_location: None,
             source_server: None,
+            unresolved: Vec::new(),
         }
+    }
+
+    /// Records a tool-relative JSON pointer whose value a static scan could not evaluate
+    /// (see [`ToolSpec::unresolved`]). Duplicates are ignored and the list stays sorted.
+    #[must_use]
+    pub fn with_unresolved(mut self, pointer: impl Into<String>) -> Self {
+        let pointer = pointer.into();
+        if let Err(idx) = self.unresolved.binary_search(&pointer) {
+            self.unresolved.insert(idx, pointer);
+        }
+        self
+    }
+
+    /// Returns `true` when `pointer` (tool-relative, e.g. `/description`) or one of its
+    /// ancestors was declared in source but could not be statically evaluated.
+    pub fn is_unresolved(&self, pointer: &str) -> bool {
+        self.unresolved.iter().any(|u| {
+            u.is_empty()
+                || pointer == u
+                || (pointer.starts_with(u.as_str()) && pointer[u.len()..].starts_with('/'))
+        })
     }
 
     /// Attaches a human-readable title.

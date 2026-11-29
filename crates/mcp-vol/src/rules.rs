@@ -402,6 +402,11 @@ pub(crate) fn evaluate_rules(
         }
     }
 
+    // A static source scan can find a field declared through an expression it cannot
+    // evaluate (a function call, an import from an unscanned file). Such a field is
+    // unknown, not missing: drop findings that would report it as missing or wrong.
+    findings.retain(|f| !targets_unresolved(f, &tool_map));
+
     // Deterministic ordering: highest severity first, then code, then tool name.
     findings.sort_by(|a, b| {
         b.severity
@@ -956,6 +961,7 @@ fn check_vol009(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
     let mut missing: Vec<(String, String)> = params
         .into_iter()
         .filter(|p| !has_description(p.schema))
+        .filter(|p| !tool.is_unresolved(&format!("/inputSchema{}/description", p.pointer_suffix)))
         .map(|p| (p.path, p.pointer_suffix))
         .collect();
     missing.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1035,7 +1041,9 @@ fn check_vol010(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
             || param.schema.get("pattern").is_some()
             || param.schema.get("oneOf").is_some()
             || param.schema.get("anyOf").is_some();
-        if has_constraint {
+        if has_constraint
+            || tool.is_unresolved(&format!("/inputSchema{}/enum", param.pointer_suffix))
+        {
             continue;
         }
         let lower = param.name.to_lowercase();
@@ -1768,14 +1776,9 @@ fn check_vol022_tool(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<F
         return;
     };
     let lower = desc.to_lowercase();
-    let words: Vec<&str> = lower
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| !w.is_empty())
-        .collect();
-
     let mut matched = Vec::new();
     for marker in ["todo", "tbd", "fixme", "xxx"] {
-        if words.contains(&marker) {
+        if has_placeholder_marker(&lower, marker) {
             matched.push(marker.to_uppercase());
         }
     }
@@ -2056,6 +2059,88 @@ fn clause_opening_mutating_verb(self_prose_lower: &str, verbs: &[&str]) -> Optio
         }
     }
     None
+}
+
+/// `true` when `marker` (e.g. `todo`) appears in `lower` as an unfinished-text marker,
+/// not as a word the description talks about: a search tool may well say
+/// `find "TODO" comments` or `Search for TODO in code`.
+fn has_placeholder_marker(lower: &str, marker: &str) -> bool {
+    const MENTION_BEFORE: &[&str] = &[
+        "for", "find", "finds", "search", "searches", "like", "as", "the", "a", "an", "g", "grep",
+        "match", "matches", "pattern",
+    ];
+    const MENTION_AFTER: &[&str] = &[
+        "comment", "comments", "item", "items", "marker", "markers", "tag", "tags", "note",
+        "notes", "line", "lines", "entries",
+    ];
+    let bytes = lower.as_bytes();
+    let mut words: Vec<(usize, &str)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, c) in lower
+        .char_indices()
+        .chain(std::iter::once((lower.len(), ' ')))
+    {
+        let is_word = c.is_alphanumeric() || c == '_';
+        match (is_word, start) {
+            (true, None) => start = Some(idx),
+            (false, Some(s)) => {
+                words.push((s, &lower[s..idx]));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    words.iter().enumerate().any(|(i, &(start, w))| {
+        if w != marker {
+            return false;
+        }
+        let quoted = start > 0 && matches!(bytes[start - 1], b'"' | b'\'' | b'`');
+        let before = i.checked_sub(1).map(|j| words[j].1);
+        let after = words.get(i + 1).map(|x| x.1);
+        !quoted
+            && !before.is_some_and(|b| MENTION_BEFORE.contains(&b))
+            && !after.is_some_and(|a| MENTION_AFTER.contains(&a))
+    })
+}
+
+/// Tool-relative part of a finding's `/tools/<name>/...` JSON pointer.
+fn tool_relative_pointer(finding: &Finding) -> Option<&str> {
+    let prefix = format!("/tools/{}", escape_pointer(&finding.tool));
+    let rest = finding.json_pointer.strip_prefix(prefix.as_str())?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+}
+
+fn targets_unresolved(finding: &Finding, tools: &BTreeMap<&str, &ToolSpec>) -> bool {
+    // An exact duplicate or a near-identical pair is a fact about names and known
+    // prose; an unknown field cannot make it go away.
+    if finding.code == "VOL014" {
+        return false;
+    }
+    let Some(tool) = tools.get(finding.tool.as_str()) else {
+        return false;
+    };
+    if tool.unresolved.is_empty()
+        && finding
+            .related_tool
+            .as_deref()
+            .and_then(|r| tools.get(r))
+            .is_none_or(|t| t.unresolved.is_empty())
+    {
+        return false;
+    }
+    if let Some(rel) = tool_relative_pointer(finding) {
+        if tool.is_unresolved(rel) {
+            return true;
+        }
+    }
+    // VOL005 reads both siblings' prose: an unknown description on either side
+    // means the cross-reference may well be there.
+    finding.code == "VOL005"
+        && finding
+            .related_tool
+            .as_deref()
+            .and_then(|r| tools.get(r))
+            .is_some_and(|t| t.is_unresolved("/description"))
 }
 
 fn escape_pointer(segment: &str) -> String {
