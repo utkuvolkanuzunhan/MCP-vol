@@ -321,10 +321,27 @@ fn plain_exchange(mut stream: TcpStream, wire: &[u8], addr: &str) -> Result<Vec<
         .and_then(|_| stream.flush())
         .map_err(|e| format!("failed to send HTTP request to {addr}: {e}"))?;
     let mut raw = Vec::new();
-    stream
+    (&mut stream)
+        .take(MAX_RESPONSE_BYTES + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("failed to read HTTP response from {addr} (timeout/IO): {e}"))?;
+    check_response_size(&raw, addr)?;
     Ok(raw)
+}
+
+/// Largest HTTP response body (headers included) accepted from an MCP server. Real
+/// `tools/list` pages are kilobytes; the cap stops a misbehaving or hostile server from
+/// exhausting memory.
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn check_response_size(raw: &[u8], addr: &str) -> Result<(), String> {
+    if raw.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err(format!(
+            "HTTP response from {addr} exceeds {} MiB; refusing to buffer it",
+            MAX_RESPONSE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "https")]
@@ -387,14 +404,21 @@ mod tls {
             .and_then(|_| tls.flush())
             .map_err(|e| format!("TLS handshake/send to {addr} failed: {e}"))?;
         let mut raw = Vec::new();
-        match tls.read_to_end(&mut raw) {
-            Ok(_) => Ok(raw),
+        let read = (&mut tls)
+            .take(super::MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut raw);
+        match read {
+            Ok(_) => {}
             // Many servers close `Connection: close` responses without TLS close_notify.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => Ok(raw),
-            Err(e) => Err(format!(
-                "failed to read HTTPS response from {addr} (TLS/timeout/IO): {e}"
-            )),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to read HTTPS response from {addr} (TLS/timeout/IO): {e}"
+                ))
+            }
         }
+        super::check_response_size(&raw, addr)?;
+        Ok(raw)
     }
 }
 
