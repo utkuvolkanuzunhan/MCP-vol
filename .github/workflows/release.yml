@@ -37,7 +37,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --bin mcp-vol --target ${{ matrix.target }}
+        run: cargo build --release --bin mcp-vol --features https --target ${{ matrix.target }}
 
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'

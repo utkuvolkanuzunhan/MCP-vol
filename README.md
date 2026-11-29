@@ -153,7 +153,7 @@ Downloads the prebuilt release binary in ~1 second (works natively in TypeScript
     sarif-output: mcp-vol.sarif
 ```
 
-**Remote / authenticated servers:** `https://` support is an opt-in build feature (pure-Rust `rustls`, the default build stays dependency-free):
+**Remote / authenticated servers:** prebuilt release binaries (`cargo binstall`), the GitHub Action and the Docker image include `https://` support. From source it is an opt-in build feature (pure-Rust `rustls`; the default `cargo install` build stays dependency-free):
 
 ```bash
 cargo install mcp-vol-cli --features https
