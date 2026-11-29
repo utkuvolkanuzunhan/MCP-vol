@@ -1091,3 +1091,76 @@ fn scan_fails_when_no_tools_are_found_unless_allowed() {
     assert!(allowed.status.success());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn badge_renders_markdown_json_and_svg_for_the_self_audit() {
+    let cmd_str = format!("{} mcp", bin());
+    let run = |format: &str| {
+        let output = Command::new(bin())
+            .args(["badge", "--stdio", &cmd_str, "--format", format])
+            .output()
+            .expect("run mcp-vol badge");
+        assert!(
+            output.status.success(),
+            "badge --format {format} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+
+    assert_eq!(
+        run("markdown"),
+        "[![mcp-vol: 5.00/5 (A)](https://img.shields.io/badge/mcp--vol-5.00%2F5%20%28A%29-brightgreen)](https://github.com/utkuvolkanuzunhan/MCP-vol)"
+    );
+    let endpoint: Value = serde_json::from_str(&run("json")).expect("endpoint JSON");
+    assert_eq!(
+        endpoint,
+        json!({"schemaVersion": 1, "label": "mcp-vol", "message": "5.00/5 (A)", "color": "brightgreen"})
+    );
+    let svg = run("svg");
+    assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
+}
+
+#[test]
+fn badge_reuses_an_existing_report_and_rejects_two_sources() {
+    let dir = std::env::temp_dir().join(format!("mcp-vol-badge-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let report = dir.join("report.json");
+    fs::write(
+        &report,
+        r#"{"summary":{"overall_score":3.6,"tier":"B"},"findings":[]}"#,
+    )
+    .unwrap();
+
+    let output = Command::new(bin())
+        .args([
+            "badge",
+            "--report",
+            report.to_str().unwrap(),
+            "--link",
+            "https://example.com/ci",
+        ])
+        .output()
+        .expect("run mcp-vol badge --report");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "[![mcp-vol: 3.60/5 (B)](https://img.shields.io/badge/mcp--vol-3.60%2F5%20%28B%29-green)](https://example.com/ci)"
+    );
+
+    let output = Command::new(bin())
+        .args(["badge", "--report", report.to_str().unwrap(), "--scan", "."])
+        .output()
+        .expect("run mcp-vol badge with two sources");
+    assert_eq!(output.status.code(), Some(2));
+
+    fs::write(&report, r#"{"tools":[]}"#).unwrap();
+    let output = Command::new(bin())
+        .args(["badge", "--report", report.to_str().unwrap()])
+        .output()
+        .expect("run mcp-vol badge on a non-report");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("INVALID_REPORT"));
+
+    fs::remove_dir_all(&dir).ok();
+}

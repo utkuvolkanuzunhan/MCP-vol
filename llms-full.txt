@@ -199,6 +199,7 @@ Install: `npx mcp-vol` (npm), `uvx mcp-vol` or `pipx run mcp-vol` (PyPI), `cargo
 - `mcp-vol init [--dir .] [--rmcp] [--force]`
 - `mcp-vol schema [audit|eval|diff|plan|patch|apply|compose|scan|compare|config]`
 - `mcp-vol rules [--format json|text]`
+- `mcp-vol badge [FILE|-] [--stdio "<cmd>"] [--http "http://..."] [--scan PATH] [--report REPORT.json] [--timeout-secs 15] [--config path] [--format markdown|json|svg] [--label mcp-vol] [--link URL]`
 - `mcp-vol mcp`
 
 ### Exit Codes
