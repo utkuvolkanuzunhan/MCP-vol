@@ -269,12 +269,19 @@ pub trait Ranker: Send + Sync {
 }
 ```
 
+**Local embeddings example:** [`examples/fastembed-ranker`](examples/fastembed-ranker) is a standalone crate (not a workspace member, so `fastembed` / ONNX Runtime never enter `mcp-vol`'s dependency tree) that implements `Ranker` with `fastembed` (`bge-small-en-v1.5`) plus a BM25 + embedding RRF fusion, and prints a side-by-side `compare_rankers` table:
+
+```bash
+cd examples/fastembed-ranker
+cargo run --release -- ../../benchmarks/catalogs/filesystem.json ../../benchmarks/evals/filesystem_eval.json
+```
+
 ---
 
 ## Architecture & Minimal Dependencies
 
 - **`crates/mcp-vol`** (core library, `#![deny(missing_docs)]`): depends **only** on `serde`, `serde_json`, `thiserror`. Zero async runtime, zero HTTP client, zero LLM SDKs. Optional features: `sarif` (default, zero extra deps) and `rmcp` (`rmcp 3.12`, `default-features = false`).
-- **`crates/mcp-vol-cli`** (`mcp-vol` binary): adds only `clap` plus zero-dependency JSON-RPC 2.0 stdio (`--stdio`) and local Streamable HTTP (`--http`, pure `std::net::TcpStream` with `Mcp-Session-Id` & SSE support) clients and the 7-tool stdio MCP server (`mcp-vol mcp`).
+- **`crates/mcp-vol-cli`** (`mcp-vol` binary): adds only `clap` plus zero-dependency JSON-RPC 2.0 stdio (`--stdio`) and Streamable HTTP (`--http`, pure `std::net::TcpStream` with `Mcp-Session-Id` & SSE support; TLS only behind the opt-in `https` feature) clients and the 7-tool stdio MCP server (`mcp-vol mcp`).
 
 ---
 
