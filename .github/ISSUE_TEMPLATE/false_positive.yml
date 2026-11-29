@@ -1,0 +1,85 @@
+name: False positive or missed defect
+description: A rule fired on a tool that is fine, or stayed quiet on a tool that confuses agents.
+title: "[VOL___] "
+labels: ["rule-calibration"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks! Rule calibration reports are the most useful feedback this project gets.
+        Please paste the **smallest** input that reproduces the problem. Remove secrets and private URLs first.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What happened?
+      options:
+        - False positive (a rule fired, but the tool is fine)
+        - Missed defect (no rule fired, but agents get this tool wrong)
+        - Wrong severity or score
+    validations:
+      required: true
+  - type: input
+    id: rule
+    attributes:
+      label: Rule code
+      description: For example `VOL009`. Leave empty for a missed defect.
+      placeholder: VOL0__
+  - type: dropdown
+    id: source
+    attributes:
+      label: Where did the tools come from?
+      options:
+        - JSON catalog (`mcp-vol check tools.json`)
+        - Live server (`--stdio` or `--http`)
+        - Source scan, Rust (rmcp)
+        - Source scan, TypeScript / JavaScript
+        - Source scan, Python
+        - Source scan, Go
+        - Library API
+    validations:
+      required: true
+  - type: textarea
+    id: input
+    attributes:
+      label: Minimal input
+      description: A `tools/list` excerpt or the source snippet that defines the tool.
+      render: json
+      value: |
+        {
+          "tools": [
+            {
+              "name": "",
+              "description": "",
+              "inputSchema": { "type": "object", "properties": {} }
+            }
+          ]
+        }
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: mcp-vol output
+      description: Run with `--format text` and paste the relevant finding.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Why is this wrong?
+      description: What should happen instead, and how does it affect which tool an agent picks?
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: Public server (optional)
+      description: Link to the MCP server, if it is public. It helps us add it to the benchmark set.
+  - type: input
+    id: version
+    attributes:
+      label: mcp-vol version
+      placeholder: output of `mcp-vol --version`
+    validations:
+      required: true
