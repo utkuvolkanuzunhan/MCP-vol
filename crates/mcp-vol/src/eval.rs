@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -507,7 +507,12 @@ impl EvalSuite {
         let mut failures = Vec::new();
 
         for case in &self.cases {
-            let ranked = ranker.rank(&case.query, catalog, k);
+            // Third-party `Ranker`s may return more than `k` candidates or repeat a tool;
+            // score only the first `k` distinct tools so Recall@k / MRR / NDCG@k stay honest.
+            let mut seen = BTreeSet::new();
+            let mut ranked = ranker.rank(&case.query, catalog, k);
+            ranked.retain(|r| seen.insert(r.tool_name.clone()));
+            ranked.truncate(k);
             let predicted_top1 = ranked.first().map(|r| r.tool_name.clone());
             let expected_rank = ranked
                 .iter()
@@ -538,7 +543,15 @@ impl EvalSuite {
                 }
             }
             let mut ideal_rels = vec![2.0_f32];
-            ideal_rels.resize(1 + case.acceptable_tools.len(), 1.0_f32);
+            // Count each acceptable alternative once, and never the primary tool itself, so a
+            // perfect ranking always scores NDCG = 1.0.
+            let acceptable_distinct = case
+                .acceptable_tools
+                .iter()
+                .filter(|t| **t != case.expected_tool)
+                .collect::<BTreeSet<_>>()
+                .len();
+            ideal_rels.resize(1 + acceptable_distinct, 1.0_f32);
             ideal_rels.truncate(k);
             let idcg: f32 = ideal_rels
                 .into_iter()

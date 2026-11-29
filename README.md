@@ -10,7 +10,7 @@ It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with
 [![docs.rs](https://docs.rs/mcp-vol/badge.svg)](https://docs.rs/mcp-vol)
 [![Self-Audit](https://img.shields.io/badge/self--audit-5.00%2F5.00%20Tier%20A-brightgreen.svg)](benchmarks/REPORT.md)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](#architecture--minimal-dependencies)
 
 <p align="center">
   <img src="docs/demo/demo.gif" alt="mcp-vol scanning a Python FastMCP server: the scan fails with VOL002 and VOL009 errors and file:line locations, then a live stdio check of a clean server passes with 5.00/5.00" width="900">
@@ -324,6 +324,7 @@ cargo run --release -- ../../benchmarks/catalogs/filesystem.json ../../benchmark
 ## Architecture & Minimal Dependencies
 
 - **`crates/mcp-vol`** (core library, `#![deny(missing_docs)]`): depends **only** on `serde`, `serde_json`, `thiserror`. Zero async runtime, zero HTTP client, zero LLM SDKs. Optional features: `sarif` (default, zero extra deps) and `rmcp` (`rmcp 3.12`, `default-features = false`).
+- **Minimum Rust:** library `1.82`, CLI `1.85` (clap 4.6), library with the `rmcp` feature `1.88` (rmcp 3.12's own minimum).
 - **`crates/mcp-vol-cli`** (`mcp-vol` binary): adds only `clap` plus zero-dependency JSON-RPC 2.0 stdio (`--stdio`) and Streamable HTTP (`--http`, pure `std::net::TcpStream` with `Mcp-Session-Id` & SSE support; TLS only behind the opt-in `https` feature) clients and the 7-tool stdio MCP server (`mcp-vol mcp`).
 - **`crates/mcp-vol-wasm`** (unpublished): a C-ABI wrapper that compiles the core to `wasm32-unknown-unknown` for the [browser playground](https://utkuvolkanuzunhan.github.io/MCP-vol/) (`playground/`, built with `./playground/build.sh`). No `wasm-bindgen`, no extra dependencies beyond the core and `serde_json`.
 

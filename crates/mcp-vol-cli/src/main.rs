@@ -3,6 +3,7 @@ mod http_client;
 mod mcp_server;
 mod pagination;
 mod stdio_client;
+mod write_back;
 
 use std::fs;
 use std::io::{self, Read};
@@ -128,6 +129,11 @@ enum Commands {
         /// Minimum finding severity that triggers exit code 1.
         #[arg(long, value_enum)]
         fail_on: Option<FailOnArg>,
+
+        /// Pass even when no MCP tools are found (by default an empty scan exits 2, because a
+        /// wrong path or an unsupported registration pattern would otherwise pass CI silently).
+        #[arg(long)]
+        allow_empty: bool,
     },
 
     /// Audit a composed multi-server agent stack for per-server token share, cross-server duplicates, and deferral candidates.
@@ -743,6 +749,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             compact,
             max_findings,
             fail_on,
+            allow_empty,
         } => {
             let scan_report = scan_path(&path).map_err(|e| {
                 CliErr::new(
@@ -770,6 +777,17 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             }
 
             let catalog = scan_report.to_catalog();
+            if catalog.is_empty() && !allow_empty {
+                return Err(CliErr::new(
+                    "NO_TOOLS_FOUND",
+                    format!(
+                        "no MCP tool definitions found in '{}' ({} source file(s) scanned)",
+                        path.display(),
+                        scan_report.files_scanned
+                    ),
+                    "Point `scan` at the directory that registers your tools, audit the live server with `mcp-vol check --stdio \"<cmd>\"`, or pass `--allow-empty` if an empty result is expected.",
+                ));
+            }
             let mut cfg = load_config(config.as_deref())?;
             if let Some(f) = fail_on {
                 cfg.fail_on = f.into();
@@ -967,13 +985,23 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
 
             if write {
                 let path = file.as_ref().expect("validated above");
-                let serialized = fixed_catalog.to_mcp_json().map_err(|e| {
+                let original = fs::read_to_string(path).map_err(|e| {
                     CliErr::new(
-                        "SERIALIZE_ERROR",
-                        e.to_string(),
-                        "Fixed catalog serialization failed.",
+                        "IO_ERROR",
+                        format!("failed to re-read '{}': {e}", path.display()),
+                        "Verify the catalog file was not moved or deleted while fixing.",
                     )
                 })?;
+                // Write back into the original document so envelopes, `_meta`, and vendor
+                // fields survive; only the fields a patch changed are replaced.
+                let serialized = write_back::merge_fixed_tools(&original, &catalog, &fixed_catalog)
+                    .map_err(|e| {
+                        CliErr::new(
+                            "SERIALIZE_ERROR",
+                            e,
+                            "Fixed catalog serialization failed; the file was not modified.",
+                        )
+                    })?;
                 fs::write(path, serialized).map_err(|e| {
                     CliErr::new(
                         "IO_ERROR",

@@ -3,7 +3,8 @@ name = "mcp-vol-cli"
 description = "CLI and 7-tool stdio MCP server for mcp-vol: 24-rule MCP auditing, Rust/TS/Python/Go static scanning, multi-server composition, RFC 6902 auto-fix, and BM25 selection eval."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# clap 4.6 (edition 2024) needs Rust 1.85; the core library keeps the workspace MSRV.
+rust-version = "1.85"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
