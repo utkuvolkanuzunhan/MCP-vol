@@ -3,6 +3,8 @@
 **Clippy / Ruff for MCP tools.** A zero-LLM, deterministic linter and CI gate for Model Context Protocol tool definitions.
 It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with **$0 API cost** and the same result on every run.
 
+**[▶ Try it in your browser](https://utkuvolkanuzunhan.github.io/MCP-vol/)**: paste a `tools/list` response or server source and get the score, findings and fix hints instantly. Runs locally in WebAssembly, nothing is uploaded.
+
 [![CI](https://github.com/utkuvolkanuzunhan/MCP-vol/actions/workflows/ci.yml/badge.svg)](https://github.com/utkuvolkanuzunhan/MCP-vol/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/mcp-vol.svg)](https://crates.io/crates/mcp-vol)
 [![docs.rs](https://docs.rs/mcp-vol/badge.svg)](https://docs.rs/mcp-vol)
@@ -32,7 +34,7 @@ findings: 3 error, 7 warn, 0 info | collisions: 0 | shadowing risks: 0
   Tool 'find_docs' has 1 parameter(s) missing JSON Schema `description`: query.
 ```
 
-More: [Quick Start](#quick-start) · [GitHub Action](#2-drop-in-github-action-actionyml--zero-rust-required) · [Benchmark](#real-world-benchmark-16-official-mcp-reference-servers-115-tools) · [Rules](#built-in-rules-vol001vol024) · [docs.rs](https://docs.rs/mcp-vol)
+More: [Playground](https://utkuvolkanuzunhan.github.io/MCP-vol/) · [Quick Start](#quick-start) · [GitHub Action](#2-drop-in-github-action-actionyml--zero-rust-required) · [Benchmark](#real-world-benchmark-16-official-mcp-reference-servers-115-tools) · [Rules](#built-in-rules-vol001vol024) · [docs.rs](https://docs.rs/mcp-vol)
 
 
 ---
@@ -97,6 +99,10 @@ Auditing all **16 official Model Context Protocol reference servers** ([`benchma
 ---
 
 ## Quick Start
+
+### 0. Try It in the Browser (No Install)
+
+The [playground](https://utkuvolkanuzunhan.github.io/MCP-vol/) runs the same auditor compiled to WebAssembly. Paste a `tools/list` JSON or Rust / TypeScript / Python / Go server source, or pick one of the 16 official reference servers, and get the 1–5 score, every `VOL` finding with its JSON pointer and `fix_hint`, the RFC 6902 patches, and the auto-fixed catalog. "Copy share link" encodes the input in the URL so you can send a result to a teammate.
 
 ### 1. CLI (Works with ANY MCP Server: Rust, TypeScript, Python, Go)
 
@@ -282,6 +288,7 @@ cargo run --release -- ../../benchmarks/catalogs/filesystem.json ../../benchmark
 
 - **`crates/mcp-vol`** (core library, `#![deny(missing_docs)]`): depends **only** on `serde`, `serde_json`, `thiserror`. Zero async runtime, zero HTTP client, zero LLM SDKs. Optional features: `sarif` (default, zero extra deps) and `rmcp` (`rmcp 3.12`, `default-features = false`).
 - **`crates/mcp-vol-cli`** (`mcp-vol` binary): adds only `clap` plus zero-dependency JSON-RPC 2.0 stdio (`--stdio`) and Streamable HTTP (`--http`, pure `std::net::TcpStream` with `Mcp-Session-Id` & SSE support; TLS only behind the opt-in `https` feature) clients and the 7-tool stdio MCP server (`mcp-vol mcp`).
+- **`crates/mcp-vol-wasm`** (unpublished): a C-ABI wrapper that compiles the core to `wasm32-unknown-unknown` for the [browser playground](https://utkuvolkanuzunhan.github.io/MCP-vol/) (`playground/`, built with `./playground/build.sh`). No `wasm-bindgen`, no extra dependencies beyond the core and `serde_json`.
 
 ---
 
