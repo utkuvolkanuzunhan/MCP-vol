@@ -606,6 +606,23 @@ impl CliErr {
     }
 }
 
+/// `println!` that exits quietly when stdout is closed early (e.g. `mcp-vol check ... | head`).
+///
+/// `println!` panics on `EPIPE`. Exit status 141 matches what a shell reports for a process
+/// killed by `SIGPIPE`, so `set -o pipefail` scripts still see the pipeline as interrupted.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        if let Err(e) = writeln!(stdout, $($arg)*).and_then(|()| stdout.flush()) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(141);
+            }
+            panic!("failed printing to stdout: {e}");
+        }
+    }};
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let json_errors = matches!(
@@ -772,7 +789,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                         "SourceScanReport serialization failed.",
                     )
                 })?;
-                println!("{out}");
+                outln!("{out}");
                 return Ok(ExitCode::SUCCESS);
             }
 
@@ -879,7 +896,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 EvalFormat::Text => report.to_text(),
                 EvalFormat::Markdown => report.to_markdown(),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
 
             if fail_on_duplicates && report.cross_server_exact_duplicates > 0 {
                 Ok(ExitCode::from(1))
@@ -915,7 +932,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 })?,
                 PlanFormat::Markdown => plan.to_markdown(),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -949,7 +966,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                     "PatchSet serialization failed.",
                 )
             })?;
-            println!("{rendered}");
+            outln!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1021,7 +1038,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                         "ApplyReport serialization failed.",
                     )
                 })?;
-                println!("{out}");
+                outln!("{out}");
             } else {
                 let combined = json!({
                     "report": report,
@@ -1039,7 +1056,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                         "Fix output serialization failed.",
                     )
                 })?;
-                println!("{out}");
+                outln!("{out}");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1075,7 +1092,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                     "EvalSuite serialization failed.",
                 )
             })?;
-            println!("{rendered}");
+            outln!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1116,7 +1133,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 EvalFormat::Text => report.to_text(),
                 EvalFormat::Markdown => report.to_markdown(),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
 
             let failed_top1 = min_top1.is_some_and(|min| report.top1_accuracy < min);
             let failed_recall = min_recall.is_some_and(|min| report.recall_at_k < min);
@@ -1159,7 +1176,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 })?,
                 RulesFormat::Text => explanation.to_text(),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1206,7 +1223,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 EvalFormat::Text => comparison.to_text(),
                 EvalFormat::Markdown => comparison.to_markdown(),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1257,7 +1274,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 EvalFormat::Text => diff.to_text(),
                 EvalFormat::Markdown => diff.to_markdown(),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
 
             if fail_on_regression && diff.regressed {
                 Ok(ExitCode::from(1))
@@ -1328,7 +1345,7 @@ fn mcp_tools_are_agent_ready() {
                 }
             }
 
-            println!(
+            outln!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "initialized": true,
@@ -1349,7 +1366,7 @@ fn mcp_tools_are_agent_ready() {
                     "Schema serialization failed.",
                 )
             })?;
-            println!("{out}");
+            outln!("{out}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1364,11 +1381,11 @@ fn mcp_tools_are_agent_ready() {
                             "Rule list serialization failed.",
                         )
                     })?;
-                    println!("{out}");
+                    outln!("{out}");
                 }
                 RulesFormat::Text => {
                     for r in rules {
-                        println!(
+                        outln!(
                             "{} [{}] ({}) — {}\n  fix: {}",
                             r.code,
                             r.default_severity.as_str().to_uppercase(),
@@ -1408,7 +1425,7 @@ fn mcp_tools_are_agent_ready() {
                 BadgeFormat::Json => badge::endpoint_json(&label, &data),
                 BadgeFormat::Svg => badge::svg(&label, &data),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1541,7 +1558,7 @@ fn render_audit_and_exit(
             )
         })?,
     };
-    println!("{rendered}");
+    outln!("{rendered}");
 
     if passed {
         Ok(ExitCode::SUCCESS)

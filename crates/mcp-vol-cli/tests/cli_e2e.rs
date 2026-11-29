@@ -1164,3 +1164,31 @@ fn badge_reuses_an_existing_report_and_rejects_two_sources() {
 
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn closed_stdout_pipe_exits_quietly_instead_of_panicking() {
+    // ~90 KB of JSON: more than a pipe buffer, so writing hits EPIPE once the reader is gone.
+    let catalog = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../benchmarks/catalogs/github.json"
+    );
+    let mut child = Command::new(bin())
+        .args(["check", catalog, "--format", "json", "--fail-on", "none"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp-vol check");
+
+    let mut first = [0u8; 16];
+    std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut first).unwrap();
+    drop(child.stdout.take());
+
+    let output = child.wait_with_output().expect("wait for mcp-vol");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "unexpected panic: {stderr}");
+    assert_ne!(
+        output.status.code(),
+        Some(101),
+        "exited via panic: {stderr}"
+    );
+}
