@@ -23,7 +23,7 @@ Whenever you add, rename, or edit any MCP tool (`#[tool]`, `rmcp::model::Tool`, 
    ```
 3. For prose and parameter schema fixes, inspect `findings[]` or generate a worst-tool-first checklist (`mcp-vol plan --stdio "<command>" --format markdown`):
    - `code`: stable rule identifier (`VOL001`–`VOL024`).
-   - `json_pointer`: exact field to edit (e.g., `/tools/delete_index/annotations/readOnlyHint`).
+   - `json_pointer`: exact field to edit, with the tool addressed by name (e.g., `/tools/delete_index/annotations/readOnlyHint`).
    - `source_location`: exact `file:line:column` when scanning source code.
    - `fix_hint`: exact remediation action to apply.
 4. Re-run `mcp-vol scan` / `mcp-vol check` until `summary.passed == true` and `summary.overall_score >= 4.0`.

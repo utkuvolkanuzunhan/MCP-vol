@@ -1161,3 +1161,96 @@ fn eval_scores_only_the_first_k_distinct_candidates_of_a_custom_ranker() {
     );
     assert_eq!(perfect.ndcg_at_k, 1.0);
 }
+
+/// Minimal, strict RFC 6902 applier (add / replace / remove on objects and arrays) used to
+/// prove that `suggest_patches` output is a real JSON Patch, not a name-keyed look-alike.
+fn rfc6902_apply(doc: &mut Value, op: &mcp_vol::JsonPatchOp) -> Result<(), String> {
+    let tokens: Vec<String> = op
+        .path
+        .strip_prefix('/')
+        .ok_or_else(|| format!("path must start with '/': {}", op.path))?
+        .split('/')
+        .map(|t| t.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    let (last, parents) = tokens.split_last().ok_or("empty path")?;
+    let mut node = doc;
+    for t in parents {
+        node = match node {
+            Value::Object(m) => m
+                .get_mut(t)
+                .ok_or_else(|| format!("missing '{t}' in {}", op.path))?,
+            Value::Array(a) => {
+                let i: usize = t
+                    .parse()
+                    .map_err(|_| format!("bad index '{t}' in {}", op.path))?;
+                a.get_mut(i)
+                    .ok_or_else(|| format!("index {i} out of range in {}", op.path))?
+            }
+            _ => return Err(format!("cannot descend into scalar at {}", op.path)),
+        };
+    }
+    let obj = node
+        .as_object_mut()
+        .ok_or_else(|| format!("parent of {} is not an object", op.path))?;
+    match op.op.as_str() {
+        "add" => {
+            obj.insert(last.clone(), op.value.clone().ok_or("add without value")?);
+        }
+        "replace" => {
+            let slot = obj
+                .get_mut(last)
+                .ok_or_else(|| format!("replace target missing: {}", op.path))?;
+            *slot = op.value.clone().ok_or("replace without value")?;
+        }
+        "remove" => {
+            obj.remove(last)
+                .ok_or_else(|| format!("remove target missing: {}", op.path))?;
+        }
+        other => return Err(format!("unsupported op {other}")),
+    }
+    Ok(())
+}
+
+#[test]
+fn patch_sets_apply_with_a_standard_rfc6902_applier_and_match_apply_patches() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = vec![root.join("examples/sample_tools.json")];
+    for entry in std::fs::read_dir(root.join("benchmarks/catalogs")).unwrap() {
+        files.push(entry.unwrap().path());
+    }
+    files.sort();
+    let mut total_ops = 0usize;
+    for path in files {
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let catalog = Catalog::from_mcp_json(&raw).unwrap();
+        let report = Auditor::default().audit(&catalog);
+        let patches = mcp_vol::suggest_patches(&catalog, &report);
+
+        // Apply every operation, in order, to the catalog in `ListToolsResult` shape.
+        let mut doc = json!({ "tools": catalog.tools() });
+        for patch in &patches.patches {
+            for op in &patch.operations {
+                rfc6902_apply(&mut doc, op)
+                    .unwrap_or_else(|e| panic!("{}: {} {e}", path.display(), patch.code));
+                total_ops += 1;
+            }
+        }
+
+        let via_rfc6902 = Catalog::from_mcp_json(&doc.to_string()).unwrap();
+        let (via_apply, _) = mcp_vol::apply_patches(
+            &catalog,
+            &AuditConfig::default(),
+            mcp_vol::PatchConfidence::Medium,
+        );
+        assert_eq!(
+            serde_json::to_value(via_rfc6902.tools()).unwrap(),
+            serde_json::to_value(via_apply.tools()).unwrap(),
+            "{}: standard RFC 6902 application diverges from apply_patches",
+            path.display()
+        );
+    }
+    assert!(
+        total_ops > 50,
+        "expected real patch coverage, got {total_ops} ops"
+    );
+}
