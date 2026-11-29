@@ -12,6 +12,7 @@ rust-version = "1.82"
 license = "MIT OR Apache-2.0"
 authors = ["Utku Volkan Uzunhan"]
 repository = "https://github.com/utkuvolkanuzunhan/MCP-vol"
+homepage = "https://github.com/utkuvolkanuzunhan/MCP-vol"
 keywords = ["mcp", "rmcp", "linter", "bm25", "ai-agent"]
 categories = ["development-tools", "development-tools::testing", "text-processing"]
 
