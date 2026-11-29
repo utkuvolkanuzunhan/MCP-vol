@@ -184,7 +184,14 @@ pub(crate) fn char_trigrams(text: &str) -> BTreeSet<String> {
 
 /// Detects whether a keyword appears in `haystack_lower` WITHOUT an immediately preceding negation.
 pub(crate) fn contains_non_negated_term(haystack_lower: &str, term: &str) -> bool {
-    let words: Vec<&str> = haystack_lower
+    // A negation never reaches past the end of its sentence or clause.
+    haystack_lower
+        .split(['.', ';', '!', '?', '\n'])
+        .any(|clause| clause_has_non_negated_term(clause, term))
+}
+
+fn clause_has_non_negated_term(clause: &str, term: &str) -> bool {
+    let words: Vec<&str> = clause
         .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'')
         .filter(|w| !w.is_empty())
         .collect();
@@ -205,6 +212,15 @@ pub(crate) fn contains_non_negated_term(haystack_lower: &str, term: &str) -> boo
         "non-destructive",
     ];
 
+    // Words that end a negation's scope ("does not read it, but deletes it").
+    const SCOPE_BREAKERS: &[&str] = &[
+        "but", "however", "yet", "although", "though", "except", "unless", "whereas", "instead",
+        "then",
+    ];
+    // A negation covers a coordinated list of verbs ("does not close, link, comment on,
+    // or otherwise modify any issue"): with `or`/`nor` between, the scope reaches further.
+    const LIST_WINDOW: usize = 10;
+
     for (idx, &word) in words.iter().enumerate() {
         let matched = word == term
             || (term.len() >= 4 && word.starts_with(term))
@@ -212,10 +228,17 @@ pub(crate) fn contains_non_negated_term(haystack_lower: &str, term: &str) -> boo
         if !matched {
             continue;
         }
-        let window_start = idx.saturating_sub(3);
-        let negated = words[window_start..idx]
-            .iter()
-            .any(|w| NEGATIONS.contains(w));
+        let negated = (1..=LIST_WINDOW.min(idx)).any(|back| {
+            let neg_idx = idx - back;
+            if !NEGATIONS.contains(&words[neg_idx]) {
+                return false;
+            }
+            let between = &words[neg_idx + 1..idx];
+            if between.iter().any(|w| SCOPE_BREAKERS.contains(w)) {
+                return false;
+            }
+            back <= 3 || between.iter().any(|w| *w == "or" || *w == "nor")
+        });
         if !negated {
             return true;
         }
@@ -297,6 +320,27 @@ mod tests {
         assert!(contains_non_negated_term(
             "permanently deletes the selected repository",
             "delete"
+        ));
+    }
+
+    #[test]
+    fn negation_covers_a_coordinated_verb_list() {
+        // github-mcp-server `find_duplicate` (2026-11): read-only, and says so.
+        let desc = "this is a read-only search scoped to the source issue's repository: it returns ranked candidate issues with a similarity score and confidence, and does not close, link, comment on, or otherwise modify any issue.";
+        assert!(!contains_non_negated_term(desc, "modify"));
+        // The list scope ends at a contrast word or at the end of the sentence.
+        assert!(contains_non_negated_term(
+            "does not read, list, or export rows, but modifies the table",
+            "modify"
+        ));
+        assert!(contains_non_negated_term(
+            "nothing is cached and no retry happens. modifies the record in place",
+            "modify"
+        ));
+        // Without a coordinated list the old three-word window still applies.
+        assert!(contains_non_negated_term(
+            "no confirmation prompt is shown before it will modify the file",
+            "modify"
         ));
     }
 }
