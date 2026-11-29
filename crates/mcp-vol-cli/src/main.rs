@@ -1,5 +1,6 @@
 mod http_client;
 mod mcp_server;
+mod pagination;
 mod stdio_client;
 
 use std::fs;

@@ -5,6 +5,8 @@ use std::time::Duration;
 use mcp_vol::Catalog;
 use serde_json::{json, Value};
 
+use crate::pagination::collect_tools_list_pages;
+
 /// Fetches an MCP server's `tools/list` catalog from a local Streamable HTTP endpoint
 /// (`http://127.0.0.1:...` or `http://localhost:...`) using pure `std::net::TcpStream`
 /// with zero external HTTP/TLS crate dependencies.
@@ -58,22 +60,13 @@ pub fn fetch_catalog_over_http(url: &str, timeout: Duration) -> Result<Catalog, 
     });
     let _ = http_post_json(host, port, path, &notif_body, session_id, timeout);
 
-    // 3) MCP `tools/list`
-    let list_body = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/list",
-        "params": {}
-    });
-    let list_resp = http_post_json(host, port, path, &list_body, session_id, timeout)?;
-    if let Some(err) = list_resp.payload.get("error") {
-        return Err(format!("MCP HTTP tools/list error: {err}"));
-    }
+    // 3) MCP `tools/list`, following `nextCursor` across pages on the same session.
+    let tools = collect_tools_list_pages(|req| {
+        http_post_json(host, port, path, req, session_id, timeout).map(|r| r.payload)
+    })
+    .map_err(|e| format!("MCP HTTP: {e}"))?;
 
-    let serialized = serde_json::to_string(&list_resp.payload)
-        .map_err(|e| format!("failed to re-serialize HTTP MCP response: {e}"))?;
-    Catalog::from_mcp_json(&serialized)
-        .map_err(|e| format!("failed to parse HTTP `tools/list` response: {e}"))
+    Ok(Catalog::new(tools))
 }
 
 struct HttpJsonResponse {

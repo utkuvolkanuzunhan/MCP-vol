@@ -634,9 +634,135 @@ def py_ping():
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// Reads one HTTP/1.1 request (headers + `Content-Length` body) from a mock server socket.
+fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let mut expected_total: Option<usize> = None;
+    loop {
+        let n = stream.read(&mut chunk).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if expected_total.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header_str = String::from_utf8_lossy(&raw[..pos]);
+                let cl = header_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                expected_total = Some(pos + 4 + cl);
+            }
+        }
+        if let Some(total) = expected_total {
+            if raw.len() >= total {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+fn http_json_response(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+#[test]
+fn cli_check_live_streamable_http_follows_tools_list_next_cursor() {
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral localhost port");
+    let addr = listener.local_addr().unwrap();
+
+    let tool = |name: &str, desc: &str| {
+        json!({
+            "name": name,
+            "description": desc,
+            "inputSchema": { "type": "object" },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        })
+    };
+
+    let server_handle = thread::spawn(move || {
+        let mut list_cursors: Vec<Value> = Vec::new();
+        // initialize, notifications/initialized, tools/list page 1, tools/list page 2
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let req = read_http_request(&mut stream);
+            let body_start = req.find("\r\n\r\n").map(|p| p + 4).unwrap_or(req.len());
+            let rpc: Value = serde_json::from_str(&req[body_start..]).expect("JSON-RPC body");
+
+            let response = match rpc["method"].as_str() {
+                Some("initialize") => http_json_response(
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock-http","version":"0.1.0"}}}"#,
+                ),
+                Some("notifications/initialized") => {
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+                Some("tools/list") => {
+                    let cursor = rpc["params"]["cursor"].clone();
+                    list_cursors.push(cursor.clone());
+                    let result = if cursor.is_null() {
+                        json!({
+                            "tools": [tool("get_cluster_health", "Reads local cluster health metrics from memory and returns a JSON status payload.")],
+                            "nextCursor": "page-2"
+                        })
+                    } else {
+                        json!({
+                            "tools": [tool("get_node_uptime", "Reads per-node uptime counters from memory and returns them as a JSON object keyed by node id.")]
+                        })
+                    };
+                    http_json_response(
+                        &json!({ "jsonrpc": "2.0", "id": rpc["id"], "result": result }).to_string(),
+                    )
+                }
+                other => panic!("unexpected method {other:?}"),
+            };
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+        list_cursors
+    });
+
+    let url = format!("http://{addr}/mcp");
+    let output = Command::new(bin())
+        .args(["check", "--http", &url])
+        .output()
+        .expect("run mcp-vol check --http");
+
+    let list_cursors = server_handle.join().unwrap();
+    assert_eq!(list_cursors, vec![Value::Null, json!("page-2")]);
+
+    assert!(
+        output.status.success(),
+        "paginated HTTP check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("valid AuditReport JSON");
+    assert_eq!(report["summary"]["tool_count"], 2);
+}
+
 #[test]
 fn cli_check_live_streamable_http_with_session_and_sse_framing() {
-    use std::io::Read;
     use std::net::TcpListener;
     use std::thread;
 
@@ -649,39 +775,7 @@ fn cli_check_live_streamable_http_with_session_and_sse_framing() {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
-            let mut raw = Vec::new();
-            let mut chunk = [0u8; 1024];
-            let mut expected_total: Option<usize> = None;
-            loop {
-                let n = stream.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&chunk[..n]);
-                if expected_total.is_none() {
-                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let header_str = String::from_utf8_lossy(&raw[..pos]);
-                        let cl = header_str
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                if k.trim().eq_ignore_ascii_case("content-length") {
-                                    v.trim().parse::<usize>().ok()
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(0);
-                        expected_total = Some(pos + 4 + cl);
-                    }
-                }
-                if let Some(total) = expected_total {
-                    if raw.len() >= total {
-                        break;
-                    }
-                }
-            }
-            let req = String::from_utf8_lossy(&raw);
+            let req = read_http_request(&mut stream);
 
             let response = if req.contains("\"initialize\"") {
                 let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock-http","version":"0.1.0"}}}"#;

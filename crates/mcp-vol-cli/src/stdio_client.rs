@@ -4,8 +4,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mcp_vol::{Catalog, ToolSpec};
+use mcp_vol::Catalog;
 use serde_json::{json, Value};
+
+use crate::pagination::collect_tools_list_pages;
 
 /// Default wall-clock timeout for `--stdio` MCP server handshake and `tools/list`.
 pub const DEFAULT_STDIO_TIMEOUT_SECS: u64 = 15;
@@ -120,43 +122,12 @@ fn run_mcp_handshake_and_list(
     });
     send_json_line(stdin, &initialized_note)?;
 
-    // 3. Paginate tools/list (safety cap: 100 pages).
-    let mut all_tools: Vec<ToolSpec> = Vec::new();
-    let mut cursor: Option<String> = None;
-
-    for req_id in 2_u64..102 {
-        let params = match &cursor {
-            Some(c) => json!({ "cursor": c }),
-            None => json!({}),
-        };
-        let list_req = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": "tools/list",
-            "params": params
-        });
-        send_json_line(stdin, &list_req)?;
-        let resp = read_response_for_id(rx, req_id, deadline)?;
-
-        if let Some(err) = resp.get("error") {
-            return Err(format!("MCP tools/list failed: {err}"));
-        }
-
-        let result = resp
-            .get("result")
-            .ok_or_else(|| "MCP tools/list response missing `result`".to_string())?;
-        let tools_val = result
-            .get("tools")
-            .ok_or_else(|| "MCP tools/list result missing `tools`".to_string())?;
-        let page: Vec<ToolSpec> = serde_json::from_value(tools_val.clone())
-            .map_err(|e| format!("failed to parse tools/list payload: {e}"))?;
-        all_tools.extend(page);
-
-        match result.get("nextCursor").and_then(Value::as_str) {
-            Some(next) if !next.is_empty() => cursor = Some(next.to_string()),
-            _ => break,
-        }
-    }
+    // 3. Paginate tools/list via `nextCursor` (loop and page-cap protected).
+    let all_tools = collect_tools_list_pages(|req| {
+        send_json_line(stdin, req)?;
+        let id = req["id"].as_u64().unwrap_or_default();
+        read_response_for_id(rx, id, deadline)
+    })?;
 
     Ok(Catalog::new(all_tools))
 }
@@ -283,5 +254,40 @@ mod tests {
                 "a b"
             ]
         );
+    }
+
+    #[test]
+    fn handshake_follows_next_cursor_over_stdio_framing() {
+        let (tx, rx) = mpsc::channel::<Result<Option<String>, String>>();
+        let lines = [
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"0"}}}"#,
+            "server log line that is not JSON",
+            r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"a","inputSchema":{"type":"object"}}],"nextCursor":"page-2"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/message","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"b","inputSchema":{"type":"object"}}]}}"#,
+        ];
+        for line in lines {
+            tx.send(Ok(Some(format!("{line}\n")))).unwrap();
+        }
+
+        let mut written = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let catalog = run_mcp_handshake_and_list(&mut written, &rx, deadline).unwrap();
+        let names: Vec<&str> = catalog.tools().iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+
+        let sent: Vec<Value> = String::from_utf8(written)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let list_reqs: Vec<&Value> = sent
+            .iter()
+            .filter(|r| r["method"] == "tools/list")
+            .collect();
+        assert_eq!(list_reqs.len(), 2);
+        assert_eq!(list_reqs[0]["params"], json!({}));
+        assert_eq!(list_reqs[1]["id"], 3);
+        assert_eq!(list_reqs[1]["params"]["cursor"], "page-2");
     }
 }
