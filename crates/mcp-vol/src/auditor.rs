@@ -186,7 +186,14 @@ impl Auditor {
         let mut tool_fingerprints = BTreeMap::new();
 
         for tool in catalog.tools() {
-            tool_fingerprints.insert(tool.name.clone(), tool.fingerprint());
+            // Duplicate names (a VOL017 defect) each keep a fingerprint: `name`, `name#2`, ...
+            let mut fp_key = tool.name.clone();
+            let mut copy = 1;
+            while tool_fingerprints.contains_key(&fp_key) {
+                copy += 1;
+                fp_key = format!("{}#{copy}", tool.name);
+            }
+            tool_fingerprints.insert(fp_key, tool.fingerprint());
 
             let mut dims: BTreeMap<Dimension, f32> =
                 Dimension::ALL.into_iter().map(|d| (d, 5.0_f32)).collect();
@@ -362,32 +369,80 @@ impl Auditor {
     }
 }
 
+type FindingKey = (String, String, Option<String>, String);
+
+/// Rules that report every affected parameter of a tool in one finding, with `json_pointer`
+/// aimed at the first one; that pointer moves as parameters get fixed.
+const PER_PARAMETER_RULES: &[&str] = &["VOL009", "VOL010", "VOL011"];
+
+fn finding_key(f: &Finding) -> FindingKey {
+    let pointer = if PER_PARAMETER_RULES.contains(&f.code.as_str()) {
+        match f.json_pointer.find("/inputSchema") {
+            Some(idx) => f.json_pointer[..idx + "/inputSchema".len()].to_string(),
+            None => f.json_pointer.clone(),
+        }
+    } else {
+        f.json_pointer.clone()
+    };
+    (
+        f.code.clone(),
+        f.tool.clone(),
+        f.related_tool.clone(),
+        pointer,
+    )
+}
+
+/// Parameter paths named in a per-parameter finding's evidence (empty for other rules).
+fn finding_parameters(f: &Finding) -> BTreeSet<String> {
+    if !PER_PARAMETER_RULES.contains(&f.code.as_str()) {
+        return BTreeSet::new();
+    }
+    let mut params = BTreeSet::new();
+    if let Some(evidence) = f.evidence.as_object() {
+        for (field, value) in evidence {
+            for p in value.as_array().into_iter().flatten() {
+                if let Some(p) = p.as_str() {
+                    params.insert(format!("{field}:{p}"));
+                }
+            }
+        }
+    }
+    params
+}
+
+fn finding_index(findings: &[Finding]) -> BTreeMap<FindingKey, BTreeSet<String>> {
+    let mut index: BTreeMap<FindingKey, BTreeSet<String>> = BTreeMap::new();
+    for f in findings {
+        index
+            .entry(finding_key(f))
+            .or_default()
+            .extend(finding_parameters(f));
+    }
+    index
+}
+
 /// Compares a baseline [`AuditReport`] against a newer report to detect quality regressions
 /// and LLM prompt-cache-busting schema mutations.
 #[must_use]
 pub fn diff_reports(baseline: &AuditReport, current: &AuditReport) -> AuditDiff {
-    let key = |f: &Finding| {
-        (
-            f.code.clone(),
-            f.tool.clone(),
-            f.related_tool.clone(),
-            f.json_pointer.clone(),
-        )
-    };
+    let base_keys: BTreeMap<FindingKey, BTreeSet<String>> = finding_index(&baseline.findings);
+    let curr_keys: BTreeMap<FindingKey, BTreeSet<String>> = finding_index(&current.findings);
 
-    let base_keys: BTreeSet<_> = baseline.findings.iter().map(key).collect();
-    let curr_keys: BTreeSet<_> = current.findings.iter().map(key).collect();
-
+    // A finding is new when its key is new, or when a per-parameter rule now names a
+    // parameter the baseline did not (documenting one of two parameters is not new).
     let new_findings: Vec<Finding> = current
         .findings
         .iter()
-        .filter(|f| !base_keys.contains(&key(f)))
+        .filter(|f| match base_keys.get(&finding_key(f)) {
+            None => true,
+            Some(old_params) => !finding_parameters(f).is_subset(old_params),
+        })
         .cloned()
         .collect();
     let resolved_findings: Vec<Finding> = baseline
         .findings
         .iter()
-        .filter(|f| !curr_keys.contains(&key(f)))
+        .filter(|f| !curr_keys.contains_key(&finding_key(f)))
         .cloned()
         .collect();
 

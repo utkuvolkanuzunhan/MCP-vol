@@ -98,6 +98,11 @@ enum Commands {
         /// Disable specific rule IDs (repeatable, e.g., `--disable VOL013`).
         #[arg(long = "disable")]
         disabled_rules: Vec<String>,
+
+        /// Pass even when the catalog has no tools (by default an empty catalog exits 2, because
+        /// it would otherwise score a perfect 5.00 and pass CI without auditing anything).
+        #[arg(long)]
+        allow_empty: bool,
     },
 
     /// Statically scan Rust (`rmcp`), TypeScript, Python, and Go (`mcp-go` / go-sdk) source files for MCP tools without compiling or running the server.
@@ -738,14 +743,31 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             max_tool_tokens,
             max_catalog_tokens,
             disabled_rules,
+            allow_empty,
         } => {
+            if let Some(t) = collision_threshold {
+                validate_threshold("--collision-threshold", t).map_err(|e| {
+                    CliErr::new(
+                        "INVALID_ARGS",
+                        e,
+                        "Similarity thresholds are fractions between 0.0 and 1.0 (default 0.72).",
+                    )
+                })?;
+            }
+            let mut cfg = load_config(config.as_deref())?;
             let catalog = load_catalog(
                 file.as_ref(),
                 stdio.as_deref(),
                 http.as_deref(),
                 Duration::from_secs(timeout_secs.max(1)),
             )?;
-            let mut cfg = load_config(config.as_deref())?;
+            if catalog.is_empty() && !allow_empty {
+                return Err(CliErr::new(
+                    "NO_TOOLS_FOUND",
+                    "the catalog contains no MCP tools, so there is nothing to audit",
+                    "Check that the file or server is the one that registers your tools, or pass `--allow-empty` if an empty catalog is expected.",
+                ));
+            }
             if let Some(f) = fail_on {
                 cfg.fail_on = f.into();
             }
@@ -829,14 +851,69 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             let timeout = Duration::from_secs(timeout_secs.max(1));
             let mut loaded_servers: Vec<(String, Catalog)> = Vec::new();
 
+            let mut specs = Vec::with_capacity(servers.len());
             for spec in &servers {
-                let (name, source) = spec.split_once('=').ok_or_else(|| {
+                specs.push(spec.split_once('=').ok_or_else(|| {
                     CliErr::new(
                         "INVALID_ARGS",
                         format!("invalid `--server` entry '{spec}'"),
                         "Expected `name=path.json`, `name=stdio:<cmd>`, or `name=http://host:port/mcp`.",
                     )
-                })?;
+                })?);
+            }
+            let launches = match &mcp_config {
+                Some(cfg_path) => {
+                    let raw = fs::read_to_string(cfg_path).map_err(|e| {
+                        CliErr::new(
+                            "IO_ERROR",
+                            format!("failed to read MCP config '{}': {e}", cfg_path.display()),
+                            "Pass a valid `claude_desktop_config.json`, `.mcp.json`, or `.cursor/mcp.json` path.",
+                        )
+                    })?;
+                    parse_mcp_client_config(&raw).map_err(|e| {
+                        CliErr::new(
+                            "INVALID_MCP_CONFIG",
+                            e.to_string(),
+                            "Config must contain a top-level `mcpServers` or `servers` object.",
+                        )
+                    })?
+                }
+                None => Vec::new(),
+            };
+
+            // `--header` / `--bearer-token-env` are global: with several HTTP origins in one
+            // stack, a token meant for one server would be sent to all of them.
+            if !cli.headers.is_empty() || cli.bearer_token_env.is_some() {
+                let urls = specs
+                    .iter()
+                    .map(|(_, source)| *source)
+                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                    .chain(launches.iter().filter_map(|l| {
+                        l.stdio_command
+                            .is_none()
+                            .then_some(l.url.as_deref())
+                            .flatten()
+                    }));
+                let mut origins = std::collections::BTreeSet::new();
+                for url in urls {
+                    if let Ok(origin) = http_client::url_origin(url) {
+                        origins.insert(origin);
+                    }
+                }
+                if origins.len() > 1 {
+                    return Err(CliErr::new(
+                        "INVALID_ARGS",
+                        format!(
+                            "`--header` / `--bearer-token-env` would be sent to {} different HTTP servers ({})",
+                            origins.len(),
+                            origins.into_iter().collect::<Vec<_>>().join(", ")
+                        ),
+                        "Request headers apply to every `--http` server, so they are only allowed when all HTTP servers in the stack share one origin. Audit each authenticated server separately with `mcp-vol check --http <url>`, or compose saved `tools/list` JSON files instead.",
+                    ));
+                }
+            }
+
+            for (name, source) in specs {
                 let cat = if let Some(cmd) = source.strip_prefix("stdio:") {
                     load_catalog(None, Some(cmd), None, timeout)
                 } else if source.starts_with("http://") || source.starts_with("https://") {
@@ -853,20 +930,6 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             }
 
             if let Some(cfg_path) = mcp_config {
-                let raw = fs::read_to_string(&cfg_path).map_err(|e| {
-                    CliErr::new(
-                        "IO_ERROR",
-                        format!("failed to read MCP config '{}': {e}", cfg_path.display()),
-                        "Pass a valid `claude_desktop_config.json`, `.mcp.json`, or `.cursor/mcp.json` path.",
-                    )
-                })?;
-                let launches = parse_mcp_client_config(&raw).map_err(|e| {
-                    CliErr::new(
-                        "INVALID_MCP_CONFIG",
-                        e.to_string(),
-                        "Config must contain a top-level `mcpServers` or `servers` object.",
-                    )
-                })?;
                 for launch in launches {
                     let cat = if let Some(cmd) = launch.stdio_command.as_deref() {
                         load_catalog(None, Some(cmd), None, timeout)
@@ -1481,6 +1544,17 @@ fn badge_data(src: BadgeSource<'_>) -> Result<badge::BadgeData, CliErr> {
             .to_catalog(),
         None => load_catalog(src.file, src.stdio, src.http, src.timeout)?,
     };
+    if catalog.is_empty() {
+        // An empty catalog scores a perfect 5.00/A; never print that as a README badge.
+        return Err(CliErr::new(
+            "NO_TOOLS_FOUND",
+            match src.scan {
+                Some(path) => format!("no MCP tool definitions found in '{}'", path.display()),
+                None => "the catalog contains no MCP tools".to_string(),
+            },
+            "Point the badge at the directory or server that registers your tools.",
+        ));
+    }
     let summary = Auditor::new(load_config(src.config)?)
         .audit(&catalog)
         .summary;
@@ -1656,13 +1730,119 @@ fn load_config(explicit: Option<&Path>) -> Result<AuditConfig, CliErr> {
             "Verify the `--config` path exists or run `mcp-vol schema config` for the schema.",
         )
     })?;
-    serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw)).map_err(|e| {
+    let invalid = |e: String| {
         CliErr::new(
             "INVALID_CONFIG",
             format!("invalid JSON config '{}': {e}", path.display()),
             "Run `mcp-vol schema config` to inspect all valid `.mcp-vol.json` fields.",
         )
-    })
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
+            .map_err(|e| invalid(e.to_string()))?;
+    let cfg: AuditConfig =
+        serde_json::from_value(value.clone()).map_err(|e| invalid(e.to_string()))?;
+    for (name, t) in [
+        ("collision_threshold", cfg.collision_threshold),
+        (
+            "sibling_disambiguation_threshold",
+            cfg.sibling_disambiguation_threshold,
+        ),
+        (
+            "shadow_similarity_threshold",
+            cfg.shadow_similarity_threshold,
+        ),
+    ] {
+        validate_threshold(&format!("`{name}`"), t).map_err(invalid)?;
+    }
+    // Typos must not silently change what is audited, but must not break CI either: warn.
+    for warning in config_warnings(&value) {
+        eprintln!("warning: {}: {warning}", path.display());
+    }
+    Ok(cfg)
+}
+
+/// Similarity thresholds are fractions; anything else silently disables or floods a rule.
+fn validate_threshold(name: &str, value: f32) -> Result<(), String> {
+    if (0.0..=1.0).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{name} must be between 0.0 and 1.0, got {value}"))
+    }
+}
+
+/// Unknown keys and unknown `disabled_rules` codes in a `.mcp-vol.json` document.
+fn config_warnings(value: &serde_json::Value) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let known = serde_json::to_value(AuditConfig::default()).unwrap_or_default();
+    let known: Vec<&str> = known
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    if let Some(obj) = value.as_object() {
+        for key in obj.keys() {
+            if known.contains(&key.as_str()) || key == "$schema" {
+                continue;
+            }
+            let suggestion = known
+                .iter()
+                .map(|k| (edit_distance(key, k), *k))
+                .filter(|(d, _)| *d <= 3)
+                .min();
+            warnings.push(match suggestion {
+                Some((_, k)) => format!("unknown key `{key}` is ignored (did you mean `{k}`?)"),
+                None => format!("unknown key `{key}` is ignored"),
+            });
+        }
+    }
+    let rules = all_rules();
+    let codes: Vec<&str> = rules.iter().map(|r| r.code.as_str()).collect();
+    let disabled = value
+        .get("disabled_rules")
+        .and_then(serde_json::Value::as_array);
+    for code in disabled.into_iter().flatten().filter_map(|c| c.as_str()) {
+        if codes.contains(&code) {
+            continue;
+        }
+        let upper = code.to_ascii_uppercase();
+        warnings.push(if codes.contains(&upper.as_str()) {
+            format!(
+                "`disabled_rules` entry `{code}` matches no rule (codes are upper-case: `{upper}`)"
+            )
+        } else {
+            format!("`disabled_rules` entry `{code}` matches no rule (see `mcp-vol rules`)")
+        });
+    }
+    warnings
+}
+
+/// Levenshtein distance, used only to suggest the intended config key.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut row = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != *cb);
+            row.push((prev[j] + cost).min(prev[j + 1] + 1).min(row[j] + 1));
+        }
+        prev = row;
+    }
+    prev[b.len()]
+}
+
+/// `true` when `--stdio` starts the server through a package runner that may download it first.
+fn is_package_runner(command_line: &str) -> bool {
+    let program = stdio_client::split_command_line(command_line)
+        .ok()
+        .and_then(|parts| parts.into_iter().next())
+        .unwrap_or_default();
+    let base = Path::new(&program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(base.as_str(), "npx" | "uvx" | "pipx" | "bunx" | "pnpx")
 }
 
 fn load_catalog(
@@ -1688,11 +1868,12 @@ fn load_catalog(
             } else {
                 "STDIO_ERROR"
             };
-            CliErr::new(
-                code,
-                e,
-                "Verify the MCP server command starts cleanly over stdio, or increase `--timeout-secs`.",
-            )
+            let hint = if code == "STDIO_TIMEOUT" && is_package_runner(cmd) {
+                "The first `npx` / `uvx` / `pipx` / `bunx` run downloads the server package, which can take longer than the default 15 s: retry with `--timeout-secs 60`."
+            } else {
+                "Verify the MCP server command starts cleanly over stdio, or increase `--timeout-secs`."
+            };
+            CliErr::new(code, e, hint)
         });
     }
 
@@ -1740,4 +1921,30 @@ fn load_catalog(
         "provide a tools JSON file path (`-` for stdin), `--stdio \"<cmd>\"`, or `--http \"http://...\"`",
         "Example: `mcp-vol check tools.json` or `mcp-vol check --stdio \"npx -y @modelcontextprotocol/server-memory\"`.",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_runners_get_the_first_download_timeout_hint() {
+        assert!(is_package_runner(
+            "npx -y @modelcontextprotocol/server-memory"
+        ));
+        assert!(is_package_runner("uvx mcp-server-fetch"));
+        assert!(is_package_runner("/usr/local/bin/npx.cmd -y srv"));
+        assert!(!is_package_runner("node dist/index.js"));
+        assert!(!is_package_runner("./target/debug/mcp-vol mcp"));
+    }
+
+    #[test]
+    fn config_warnings_suggest_the_intended_key() {
+        let warnings = config_warnings(&json!({ "disable_rules": [], "fail_on": "warn" }));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("did you mean `disabled_rules`"));
+        assert!(
+            config_warnings(&json!({ "$schema": "x", "disabled_rules": ["VOL001"] })).is_empty()
+        );
+    }
 }

@@ -436,7 +436,8 @@ els.output.addEventListener("click", async (e) => {
   fillExamples();
   try {
     const shared = location.hash ? await decodeShare(location.hash) : null;
-    if (shared && shared.mode && els.mode.querySelector(`option[value="${shared.mode}"]`)) {
+    // Compare values instead of building a CSS selector from the untrusted share link.
+    if (shared && shared.mode && [...els.mode.options].some((o) => o.value === shared.mode)) {
       els.mode.value = shared.mode;
       fillExamples();
     }

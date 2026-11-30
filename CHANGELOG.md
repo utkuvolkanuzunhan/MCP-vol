@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `mcp-vol check` and `mcp-vol badge` exit 2 (`NO_TOOLS_FOUND`) on an empty catalog instead of scoring it 5.00/A; `check --allow-empty` keeps the old behavior. `badge --scan` on a directory without tools no longer prints an A badge.
+- Similarity thresholds (`--collision-threshold`, and the three `*_threshold` keys in `.mcp-vol.json`) must be between 0.0 and 1.0; other values exit 2 instead of silently disabling a rule.
+- `compose` refuses `--header` / `--bearer-token-env` when the stack has HTTP servers on more than one origin, so a token for one server is never sent to another.
+
+### Fixed
+- `diff --fail-on-regression` no longer reports a regression when one of several undocumented parameters gets documented (VOL009/VOL010/VOL011 pointers moved to the next parameter). A newly affected parameter still counts.
+- Tools sharing one name each keep a fingerprint (`name`, `name#2`), so `diff` sees changes to either copy.
+- Markdown output (`check`, `plan`, `compose`, `eval`, `compare-rankers`) escapes tool, server and case names: a name with a newline, `|`, backticks or `![...](...)` can no longer break the table or embed a remote image in a PR comment.
+- SARIF `artifactLocation.uri` always uses `/`.
+- `.mcp-vol.json`: unknown keys (e.g. `disable_rules`) and `disabled_rules` codes that match no rule (e.g. `vol013`) print a warning with the likely intended spelling instead of being ignored silently.
+- `--http`: `--timeout-secs` is one wall-clock deadline for the whole exchange, including connecting. Responses finish as soon as `Content-Length`, chunked framing or the matching SSE event is complete, so servers that keep the connection or the SSE stream open no longer hang or time out. A truncated HTTPS body is reported instead of parsed.
+- `--http` sends `MCP-Protocol-Version` with the negotiated version after `initialize`, as Streamable HTTP requires.
+- `--header` errors never echo the argument (it is often a pasted secret), and the plain `http://` warning covers every custom header, not only `Authorization`.
+- `--stdio` answers server `ping` requests (and rejects other server requests with "method not found") instead of leaving them unanswered, and no longer gives up after 1000 log lines; only the deadline bounds the wait. A timeout on `npx` / `uvx` / `pipx` / `bunx` suggests `--timeout-secs 60` for the first download.
+- Playground: the shared-link `m` value is compared, not inserted into a CSS selector.
+
 ## [0.2.0] - 2026-11-30
 
 ### Upgrading from 0.1
