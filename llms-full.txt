@@ -12,7 +12,7 @@
 
 ```toml
 [dev-dependencies]
-mcp-vol = { version = "0.1", features = ["rmcp"] }
+mcp-vol = { version = "0.2", features = ["rmcp"] }
 ```
 
 Default features of `mcp-vol`: `["sarif"]` (zero additional dependencies).
@@ -92,7 +92,7 @@ let config = AuditConfig::default()
     .with_max_tool_tokens(250)
     .with_max_catalog_tokens(15_000)
     .with_fail_on(Some(Severity::Error))
-    .with_disabled_rules(["VOL013"])
+    .disable_rule("VOL013")
     .with_input_price_per_million(3.0);
 
 let report = Auditor::new(config).audit(&catalog);
@@ -149,7 +149,7 @@ let diff: AuditDiff = diff_reports(&baseline_report, &current_report);
 
 ## 5. All 24 Deterministic Rules (`VOL001`–`VOL024`)
 
-Scoring scale: `1.0–5.0` across 6 dimensions (`purpose_clarity`, `usage_guidelines`, `behavioral_transparency`, `parameter_semantics`, `conciseness`, `contextual_completeness`), 70/30 mean/worst-tool catalog rollup, Tiers `A` (≥4.5), `B` (≥3.5), `C` (≥2.5), `D` (≥1.5), `F` (<1.5).
+Scoring scale: `1.0–5.0` across 6 dimensions (`purpose_clarity`, `usage_guidelines`, `behavioral_transparency`, `parameter_semantics`, `conciseness`, `contextual_completeness`), 70/30 mean/worst-tool catalog rollup, Tiers `A` (≥4.5), `B` (≥3.5), `C` (≥2.5), `D` (≥1.8), `F` (<1.8).
 
 | Code | Default | Dimension | Patchable? | Description |
 |---|---|---|---|---|
@@ -216,7 +216,7 @@ Install: `npx mcp-vol` (npm), `uvx mcp-vol` or `pipx run mcp-vol` (PyPI), `cargo
 {"error":{"code":"STDIO_TIMEOUT","message":"...","hint":"Verify the MCP server command starts cleanly over stdio, or increase `--timeout-secs`."}}
 ```
 
-Error codes: `INVALID_ARGS`, `MISSING_INPUT`, `IO_ERROR`, `SCAN_IO_ERROR`, `CONFIG_IO_ERROR`, `INVALID_CONFIG`, `INVALID_MCP_CONFIG`, `INVALID_CATALOG_JSON`, `INVALID_EVAL_SUITE`, `INVALID_REPORT_JSON`, `STDIO_TIMEOUT`, `STDIO_ERROR`, `HTTP_ERROR`, `SERIALIZE_ERROR`, `MCP_SERVER_ERROR`.
+Error codes: `INVALID_ARGS`, `MISSING_INPUT`, `NO_TOOLS_FOUND`, `IO_ERROR`, `SCAN_IO_ERROR`, `CONFIG_IO_ERROR`, `INVALID_CONFIG`, `INVALID_MCP_CONFIG`, `INVALID_CATALOG_JSON`, `INVALID_EVAL_SUITE`, `INVALID_REPORT`, `INVALID_REPORT_JSON`, `STDIO_TIMEOUT`, `STDIO_ERROR`, `HTTP_ERROR`, `SERIALIZE_ERROR`, `MCP_SERVER_ERROR`.
 
 ---
 

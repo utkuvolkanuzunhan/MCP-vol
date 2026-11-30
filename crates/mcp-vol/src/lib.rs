@@ -10,7 +10,7 @@
 //! ### 1. Recommended `Cargo.toml`
 //! ```toml
 //! [dev-dependencies]
-//! mcp-vol = { version = "0.1", features = ["rmcp"] }
+//! mcp-vol = { version = "0.2", features = ["rmcp"] }
 //! ```
 //!
 //! ### 2. One-Line Prelude & Facades (Minimal Boilerplate)

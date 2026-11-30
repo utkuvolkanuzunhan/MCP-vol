@@ -251,7 +251,7 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ConfidenceArg::High)]
         min_confidence: ConfidenceArg,
 
-        /// Overwrite the input JSON file in-place with the fixed `{"tools":[...]}` catalog and print the before/after summary.
+        /// Write the fixed tools back into the input JSON file, keeping its structure and formatting; the file is re-read and must audit as reported.
         #[arg(long)]
         write: bool,
 
@@ -1387,7 +1387,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 let test_path = tests_dir.join("mcp_vol_gate.rs");
                 if force || !test_path.exists() {
                     let stub = r#"//! Deterministic MCP tool-selection CI gate powered by `mcp-vol`.
-//! Add `mcp-vol = { version = "0.1", features = ["rmcp"] }` under `[dev-dependencies]`.
+//! Add `mcp-vol = { version = "0.2", features = ["rmcp"] }` under `[dev-dependencies]`.
 use mcp_vol::prelude::*;
 
 #[test]
