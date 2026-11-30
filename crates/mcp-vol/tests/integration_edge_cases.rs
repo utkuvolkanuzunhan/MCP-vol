@@ -930,7 +930,10 @@ func register(s *server.MCPServer) {
         .source_location
         .as_ref()
         .expect("source_location propagated");
-    assert_eq!((loc.file.as_str(), loc.line), ("main.go", 13));
+    // Paths are reported as the scan was given them (here an absolute temp dir), so SARIF
+    // URIs resolve from where the scan ran.
+    let main_go = tmp.join("main.go").to_string_lossy().replace('\\', "/");
+    assert_eq!((loc.file.as_str(), loc.line), (main_go.as_str(), 13));
 
     #[cfg(feature = "sarif")]
     {
@@ -942,7 +945,7 @@ func register(s *server.MCPServer) {
             .find(|r| r["ruleId"] == "VOL001")
             .expect("VOL001 in SARIF");
         let phys = &res["locations"][0]["physicalLocation"];
-        assert_eq!(phys["artifactLocation"]["uri"], "main.go");
+        assert_eq!(phys["artifactLocation"]["uri"], main_go.as_str());
         assert_eq!(phys["region"]["startLine"], 13);
     }
 

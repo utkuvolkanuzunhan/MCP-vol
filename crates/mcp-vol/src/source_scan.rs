@@ -111,13 +111,7 @@ pub fn scan_path(path: &Path) -> Result<SourceScanReport> {
 
     for (file_path, lang, content) in sources {
         files_scanned += 1;
-        let display_path = file_path
-            .strip_prefix(path)
-            .ok()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(&file_path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let display_path = display_path(&file_path);
 
         let extracted = if lang == SourceLanguage::TypeScript {
             js::scan(&display_path, &content, &ts_exports)
@@ -137,6 +131,36 @@ pub fn scan_path(path: &Path) -> Result<SourceScanReport> {
         by_language,
         tools,
     })
+}
+
+/// The path reported in `source_location.file`: the scanned path as the caller gave it,
+/// joined with the file's place below it, with `./` segments dropped and `/` separators.
+/// `scan ./src` therefore reports `src/server.ts`, the same as `scan src/server.ts`, so SARIF
+/// URIs resolve from the directory the scan ran in (the repository root in CI) and GitHub
+/// code scanning can place the alert on the right file.
+fn display_path(file_path: &Path) -> String {
+    use std::path::Component;
+    let mut out = String::new();
+    for component in file_path.components() {
+        let part = match component {
+            Component::CurDir => continue,
+            Component::RootDir => {
+                out.push('/');
+                continue;
+            }
+            Component::Prefix(prefix) => {
+                out.push_str(&prefix.as_os_str().to_string_lossy());
+                continue;
+            }
+            Component::ParentDir => "..".into(),
+            Component::Normal(name) => name.to_string_lossy(),
+        };
+        if !out.is_empty() && !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(&part);
+    }
+    out.replace('\\', "/")
 }
 
 /// Pure in-memory static extractor for a single Rust, TypeScript, Python, or Go source string.
@@ -217,13 +241,17 @@ fn collect_source_files(
 fn scan_rust(file_path: &str, src: &str) -> Vec<ToolSpec> {
     let structs = parse_rust_structs(src);
     let mut tools = Vec::new();
+    // Comments and string contents blanked, offsets kept: matches are only searched for in
+    // real code, so `// #[tool(...)]` or a doc string mentioning `Tool::new(` is no tool,
+    // and quotes inside raw strings cannot unbalance the bracket search.
+    let masked = mask_rust_comments_and_strings(src);
 
     // Pattern A: `#[tool(...)]` or `#[rmcp::tool(...)]` attributes.
-    let bytes = src.as_bytes();
+    let bytes = masked.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'#' && src[i..].starts_with("#[") {
-            if let Some(attr_end) = find_balanced(src, i + 1, b'[', b']') {
+        if bytes[i] == b'#' && masked[i..].starts_with("#[") {
+            if let Some(attr_end) = find_balanced_unquoted(&masked, i + 1, b'[', b']') {
                 let inner = src[i + 2..attr_end].trim();
                 let is_tool_attr = inner == "tool"
                     || inner.starts_with("tool(")
@@ -243,11 +271,23 @@ fn scan_rust(file_path: &str, src: &str) -> Vec<ToolSpec> {
 
                     if let Some(fn_rel) = fn_offset_rel {
                         let fn_start = attr_end + 1 + fn_rel;
-                        if let Some((fn_name, params_sig)) = parse_rust_fn_header(&src[fn_start..])
+                        if let Some((fn_name, params_sig)) =
+                            parse_rust_fn_header(&src[fn_start..], &masked[fn_start..])
                         {
-                            let explicit_name = extract_kv_string(attr_body, "name");
+                            let explicit_name = match rust_kv_string(attr_body, "name") {
+                                RustValue::Literal(name) => Some(name),
+                                _ => None,
+                            };
                             let name = explicit_name.unwrap_or(fn_name);
-                            let explicit_desc = extract_kv_string(attr_body, "description");
+                            let mut desc_unresolved = false;
+                            let explicit_desc = match rust_kv_string(attr_body, "description") {
+                                RustValue::Literal(desc) => Some(desc),
+                                RustValue::Unreadable => {
+                                    desc_unresolved = true;
+                                    None
+                                }
+                                RustValue::Absent => None,
+                            };
                             let combined_doc = if !trailing_doc.is_empty() {
                                 Some(trailing_doc)
                             } else if !leading_doc.is_empty() {
@@ -255,14 +295,23 @@ fn scan_rust(file_path: &str, src: &str) -> Vec<ToolSpec> {
                             } else {
                                 None
                             };
-                            let description = explicit_desc.or(combined_doc);
+                            let description = if desc_unresolved {
+                                None
+                            } else {
+                                explicit_desc.or(combined_doc)
+                            };
 
                             let annotations = parse_rust_tool_annotations(attr_body);
                             let input_schema = build_rust_input_schema(&params_sig, &structs);
 
                             let mut spec = ToolSpec::new(name, description, input_schema)
                                 .with_source_location(loc);
-                            if let Some(title) = extract_kv_string(attr_body, "title") {
+                            if desc_unresolved {
+                                // e.g. `description = DESC` or `concat!(...)`: present but not
+                                // statically readable, so no "missing description" finding.
+                                spec = spec.with_unresolved("/description");
+                            }
+                            if let RustValue::Literal(title) = rust_kv_string(attr_body, "title") {
                                 spec = spec.with_title(title);
                             }
                             if let Some(ann) = annotations {
@@ -283,15 +332,24 @@ fn scan_rust(file_path: &str, src: &str) -> Vec<ToolSpec> {
 
     // Pattern B: `Tool::new("name", "description", ...)`
     let mut search_from = 0usize;
-    while let Some(rel) = src[search_from..].find("Tool::new(") {
+    while let Some(rel) = masked[search_from..].find("Tool::new(") {
         let pos = search_from + rel;
         let open_paren = pos + "Tool::new".len();
-        if let Some(close_paren) = find_balanced(src, open_paren, b'(', b')') {
-            let args_raw = &src[open_paren + 1..close_paren];
-            let args = split_top_level_args(args_raw);
+        if let Some(close_paren) = find_balanced_unquoted(&masked, open_paren, b'(', b')') {
+            // Split on the masked text (commas inside strings are blanked), then read the
+            // original text at the same offsets.
+            let masked_args = &masked[open_paren + 1..close_paren];
+            let args: Vec<&str> = split_top_level_args(masked_args)
+                .into_iter()
+                .map(|a| {
+                    let start =
+                        open_paren + 1 + (a.as_ptr() as usize - masked_args.as_ptr() as usize);
+                    &src[start..start + a.len()]
+                })
+                .collect();
             if args.len() >= 2 {
-                if let Some(name) = parse_quoted_string(args[0].trim()) {
-                    let desc = parse_quoted_string(args[1].trim());
+                if let Some(name) = parse_rust_string(args[0].trim()) {
+                    let desc = parse_rust_string(args[1].trim());
                     let schema = args
                         .get(2)
                         .and_then(|a| extract_json_object_from_expr(a))
@@ -308,6 +366,211 @@ fn scan_rust(file_path: &str, src: &str) -> Vec<ToolSpec> {
     }
 
     tools
+}
+
+/// A `key = value` entry of a Rust attribute.
+enum RustValue {
+    /// No such key.
+    Absent,
+    /// A string literal (plain, escaped or raw).
+    Literal(String),
+    /// The key is set, but to something that is not a literal (a `const`, `concat!`, ...).
+    Unreadable,
+}
+
+fn rust_kv_string(text: &str, key: &str) -> RustValue {
+    let masked = mask_rust_comments_and_strings(text);
+    let mut search = 0usize;
+    while let Some(rel) = masked[search..].find(key) {
+        let pos = search + rel;
+        let prev_ok = pos == 0
+            || !masked.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                && masked.as_bytes()[pos - 1] != b'_';
+        let end = pos + key.len();
+        let next_ok = masked
+            .as_bytes()
+            .get(end)
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        if prev_ok && next_ok {
+            let after = masked[end..].trim_start();
+            if after.starts_with('=') && !after.starts_with("==") {
+                let rhs_start = masked.len() - after.len() + 1;
+                return match parse_rust_string(text[rhs_start..].trim_start()) {
+                    Some(value) => RustValue::Literal(value),
+                    None => RustValue::Unreadable,
+                };
+            }
+        }
+        search = end;
+    }
+    RustValue::Absent
+}
+
+/// Reads one Rust string literal at the start of `s`: `"..."` with escapes (including a
+/// `\` line continuation) or a raw `r"..."` / `r#"..."#` string.
+fn parse_rust_string(s: &str) -> Option<String> {
+    let s = s.trim_start();
+    if let Some(after_r) = s.strip_prefix('r') {
+        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+        let body = after_r[hashes..].strip_prefix('"')?;
+        let closing = format!("\"{}", "#".repeat(hashes));
+        let end = body.find(&closing)?;
+        return Some(body[..end].to_string());
+    }
+    let mut chars = s.strip_prefix('"')?.chars().peekable();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                '0' => out.push('\0'),
+                '\n' => {
+                    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                        chars.next();
+                    }
+                }
+                'u' => {
+                    if chars.next()? != '{' {
+                        return None;
+                    }
+                    let mut hex = String::new();
+                    for h in chars.by_ref() {
+                        if h == '}' {
+                            break;
+                        }
+                        hex.push(h);
+                    }
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                }
+                'x' => {
+                    let hex: String = [chars.next()?, chars.next()?].iter().collect();
+                    out.push(char::from(u8::from_str_radix(&hex, 16).ok()?));
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+/// Blanks Rust comments (line, doc and nested block) and the contents of string, raw string
+/// and char literals with spaces, keeping newlines and every byte offset. Lifetimes (`'a`)
+/// are left as they are.
+fn mask_rust_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = bytes.to_vec();
+    let blank = |out: &mut [u8], from: usize, to: usize| {
+        for b in &mut out[from..to.min(bytes.len())] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    };
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let prev_ident = i > 0 && is_ident(bytes[i - 1]);
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let end = src[i..].find('\n').map_or(bytes.len(), |e| i + e);
+            blank(&mut out, i, end);
+            i = end;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            blank(&mut out, start, i);
+        } else if (b == b'r' || (b == b'b' && bytes.get(i + 1) == Some(&b'r'))) && !prev_ident && {
+            let r = if b == b'b' { i + 1 } else { i };
+            let hashes = bytes[r + 1..].iter().take_while(|&&c| c == b'#').count();
+            bytes.get(r + 1 + hashes) == Some(&b'"')
+        } {
+            let r = if b == b'b' { i + 1 } else { i };
+            let hashes = bytes[r + 1..].iter().take_while(|&&c| c == b'#').count();
+            let body = r + 1 + hashes + 1;
+            let closing = format!("\"{}", "#".repeat(hashes));
+            let end = src[body..]
+                .find(&closing)
+                .map_or(bytes.len(), |e| body + e + closing.len());
+            blank(&mut out, r + 1, end);
+            i = end;
+        } else if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+            blank(&mut out, start, i);
+        } else if b == b'\'' {
+            // Char literal (`'x'`, `'\n'`, `'\u{1F600}'`) or lifetime (`'a`).
+            let close = if bytes.get(i + 1) == Some(&b'\\') {
+                src[i + 2..]
+                    .char_indices()
+                    .skip(1)
+                    .take(10)
+                    .find(|&(_, c)| c == '\'')
+                    .map(|(e, _)| i + 2 + e)
+            } else {
+                src[i + 1..]
+                    .chars()
+                    .next()
+                    .map(|c| i + 1 + c.len_utf8())
+                    .filter(|&e| bytes.get(e) == Some(&b'\''))
+            };
+            match close {
+                Some(e) => {
+                    blank(&mut out, i, e + 1);
+                    i = e + 1;
+                }
+                None => i += 1,
+            }
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| src.to_string())
+}
+
+/// Like [`find_balanced`] for text whose strings are already masked: quote characters
+/// (lifetimes, leftover delimiters) are ordinary bytes.
+fn find_balanced_unquoted(src: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if bytes.get(open_idx).copied() != Some(open_ch) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if b == open_ch {
+            depth += 1;
+        } else if b == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -549,7 +812,10 @@ fn collect_rust_doc_and_fn_after(after: &str) -> (String, Option<usize>) {
     (docs.join(" "), None)
 }
 
-fn parse_rust_fn_header(from_fn: &str) -> Option<(String, String)> {
+/// `masked` is the same text with comments and strings blanked
+/// ([`mask_rust_comments_and_strings`]), so lifetimes (`<'a>`) and generic bounds
+/// (`<F: Fn(u8)>`) cannot hide the parameter list.
+fn parse_rust_fn_header(from_fn: &str, masked: &str) -> Option<(String, String)> {
     let after_fn = from_fn.strip_prefix("fn ")?;
     let name: String = after_fn
         .trim_start()
@@ -559,8 +825,13 @@ fn parse_rust_fn_header(from_fn: &str) -> Option<(String, String)> {
     if name.is_empty() {
         return None;
     }
-    let open = from_fn.find('(')?;
-    let close = find_balanced(from_fn, open, b'(', b')')?;
+    let name_end = from_fn.find(name.as_str())? + name.len();
+    let mut open = name_end + masked[name_end..].len() - masked[name_end..].trim_start().len();
+    if masked.as_bytes().get(open) == Some(&b'<') {
+        open = find_balanced_unquoted(masked, open, b'<', b'>')? + 1;
+        open += masked[open..].len() - masked[open..].trim_start().len();
+    }
+    let close = find_balanced_unquoted(masked, open, b'(', b')')?;
     Some((name, from_fn[open + 1..close].to_string()))
 }
 
@@ -627,6 +898,10 @@ fn scan_go(file_path: &str, src: &str) -> Vec<ToolSpec> {
     // derail delimiter matching, while every byte offset still maps onto `src`.
     let masked = mask_go_comments(src);
     let code = masked.as_str();
+    // Also blank string contents for *finding* calls: `"use mcp.NewTool( to add"` in a help
+    // text is no tool and must not derail the search for the real ones after it.
+    let search_view = mask_go_strings(code);
+    let search = search_view.as_str();
     let consts = parse_go_string_consts(code);
     let structs = parse_go_structs(code);
     let mut tools = Vec::new();
@@ -634,15 +909,16 @@ fn scan_go(file_path: &str, src: &str) -> Vec<ToolSpec> {
     // Pattern A: mcp-go `mcp.NewTool(name, opts...)` and `mcp.NewToolWithRawSchema(name, desc, raw)`.
     for ctor in ["NewTool(", "NewToolWithRawSchema("] {
         let mut search_from = 0usize;
-        while let Some(rel) = code[search_from..].find(ctor) {
+        while let Some(rel) = search[search_from..].find(ctor) {
             let pos = search_from + rel;
             let open = pos + ctor.len() - 1;
             if !is_go_ident_boundary(code, pos) {
                 search_from = open + 1;
                 continue;
             }
-            let Some(close) = find_balanced(code, open, b'(', b')') else {
-                break;
+            let Some(close) = find_balanced_unquoted(search, open, b'(', b')') else {
+                search_from = open + 1;
+                continue;
             };
             let args = split_top_level_args(&code[open + 1..close]);
             if let Some(name) = args.first().and_then(|a| parse_go_string_expr(a, &consts)) {
@@ -650,11 +926,17 @@ fn scan_go(file_path: &str, src: &str) -> Vec<ToolSpec> {
                     build_mcp_go_tool(name, &args[1..], &structs, &consts)
                 } else {
                     let desc = args.get(1).and_then(|a| parse_go_string_expr(a, &consts));
+                    let desc_unresolved = args.get(1).is_some() && desc.is_none();
                     let schema = args
                         .get(2)
                         .and_then(|a| parse_go_raw_json_schema(a, &consts))
                         .unwrap_or_else(empty_object_schema);
-                    ToolSpec::new(name, desc, schema)
+                    let spec = ToolSpec::new(name, desc, schema);
+                    if desc_unresolved {
+                        spec.with_unresolved("/description")
+                    } else {
+                        spec
+                    }
                 };
                 let loc = byte_to_location(file_path, src, go_qualified_start(code, pos));
                 tools.push(spec.with_source_location(loc));
@@ -666,7 +948,7 @@ fn scan_go(file_path: &str, src: &str) -> Vec<ToolSpec> {
     // Pattern B: go-sdk `mcp.AddTool(server, &mcp.Tool{Name: ..., Description: ...}, handler)`
     // (also plain `mcp.Tool{...}` literals in mcp-go code).
     let mut search_from = 0usize;
-    while let Some(rel) = code[search_from..].find("Tool{") {
+    while let Some(rel) = search[search_from..].find("Tool{") {
         let pos = search_from + rel;
         let brace = pos + "Tool".len();
         // Require a package qualifier (`mcp.Tool{`) so `ServerTool{` or `myTool{` never match.
@@ -674,17 +956,17 @@ fn scan_go(file_path: &str, src: &str) -> Vec<ToolSpec> {
             search_from = brace + 1;
             continue;
         }
-        let Some(end) = find_balanced(code, brace, b'{', b'}') else {
-            break;
+        let Some(end) = find_balanced_unquoted(search, brace, b'{', b'}') else {
+            search_from = brace + 1;
+            continue;
         };
         let fields = parse_go_composite_fields(&code[brace + 1..end]);
         if let Some(name) = fields
             .get("Name")
             .and_then(|v| parse_go_string_expr(v, &consts))
         {
-            let desc = fields
-                .get("Description")
-                .and_then(|v| parse_go_string_expr(v, &consts));
+            let desc_expr = fields.get("Description");
+            let desc = desc_expr.and_then(|v| parse_go_string_expr(v, &consts));
             let schema = fields
                 .get("InputSchema")
                 .and_then(|v| {
@@ -703,9 +985,13 @@ fn scan_go(file_path: &str, src: &str) -> Vec<ToolSpec> {
                         .and_then(|ty| go_struct_schema(ty, &structs))
                 })
                 .unwrap_or_else(empty_object_schema);
+            let desc_unresolved = desc_expr.is_some() && desc.is_none();
             let mut spec = ToolSpec::new(name, desc, schema).with_source_location(
                 byte_to_location(file_path, src, go_qualified_start(code, pos)),
             );
+            if desc_unresolved {
+                spec = spec.with_unresolved("/description");
+            }
             if let Some(title) = fields
                 .get("Title")
                 .and_then(|v| parse_go_string_expr(v, &consts))
@@ -734,6 +1020,9 @@ fn build_mcp_go_tool(
     consts: &BTreeMap<String, String>,
 ) -> ToolSpec {
     let mut description = None;
+    // Set but not statically readable (a function call, an imported constant, ...): reported
+    // as unresolved instead of as a missing description.
+    let mut desc_unresolved = false;
     let mut title = None;
     let mut hints = mcp_go_default_hints();
     let mut props = Map::new();
@@ -746,7 +1035,10 @@ fn build_mcp_go_tool(
             continue;
         };
         match func {
-            "WithDescription" => description = parse_go_string_expr(inner, consts),
+            "WithDescription" => {
+                description = parse_go_string_expr(inner, consts);
+                desc_unresolved = description.is_none();
+            }
             "WithToolTitle" => title = parse_go_string_expr(inner, consts),
             "WithTitleAnnotation" => hints.title = parse_go_string_expr(inner, consts),
             "WithReadOnlyHintAnnotation" => {
@@ -801,6 +1093,9 @@ fn build_mcp_go_tool(
     });
 
     let mut spec = ToolSpec::new(name, description, schema);
+    if desc_unresolved {
+        spec = spec.with_unresolved("/description");
+    }
     if let Some(t) = title {
         spec = spec.with_title(t);
     }
@@ -1114,6 +1409,13 @@ fn parse_go_string_consts(code: &str) -> BTreeMap<String, String> {
         while joined.ends_with('+') && idx < lines.len() {
             joined.push(' ');
             joined.push_str(lines[idx].trim());
+            idx += 1;
+        }
+        // A raw string spanning lines (`` d = `line 1 ``, ..., `` line n` ``): an odd
+        // number of backticks means it is still open, so take the next lines verbatim.
+        while joined.bytes().filter(|&b| b == b'`').count() % 2 == 1 && idx < lines.len() {
+            joined.push('\n');
+            joined.push_str(lines[idx]);
             idx += 1;
         }
         let line = joined.as_str();
@@ -1706,6 +2008,45 @@ fn go_qualified_start(code: &str, pos: usize) -> usize {
         start -= 1;
     }
     start
+}
+
+/// Blanks the contents of Go string, raw string and rune literals (quotes included) in text
+/// whose comments are already masked, keeping newlines and offsets.
+fn mask_go_strings(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let start = i;
+        match bytes[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q && bytes[i] != b'\n' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'`' {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        i = (i + 1).min(bytes.len());
+        for b in &mut out[start..i] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| code.to_string())
 }
 
 /// Replaces Go `//` and `/* */` comment bytes with spaces (newlines kept), preserving offsets.

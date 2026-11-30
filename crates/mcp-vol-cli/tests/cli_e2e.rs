@@ -1270,3 +1270,35 @@ fn closed_stdout_pipe_exits_quietly_instead_of_panicking() {
         "exited via panic: {stderr}"
     );
 }
+
+#[test]
+fn scan_of_a_subdirectory_writes_repo_relative_sarif_uris() {
+    // GitHub code scanning resolves SARIF URIs from the repository root: `scan ./src` must
+    // report `src/server.ts`, exactly like `scan src/server.ts`.
+    let root = std::env::temp_dir().join(format!("mcp-vol-sarif-uri-{}", std::process::id()));
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/server.ts"),
+        "server.tool(\"get_item\", \"\", {}, async () => ({}));\n",
+    )
+    .unwrap();
+
+    let mut uris = Vec::new();
+    for arg in ["./src", "src", "src/server.ts"] {
+        let output = Command::new(bin())
+            .current_dir(&root)
+            .args(["scan", arg, "--format", "sarif", "--fail-on", "none"])
+            .output()
+            .expect("run mcp-vol scan");
+        assert!(output.status.success(), "{arg}: {output:?}");
+        let sarif: Value = serde_json::from_slice(&output.stdout).expect("SARIF JSON");
+        let uri = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+            ["artifactLocation"]["uri"]
+            .as_str()
+            .expect("a located result")
+            .to_string();
+        uris.push(uri);
+    }
+    assert_eq!(uris, vec!["src/server.ts"; 3]);
+    let _ = fs::remove_dir_all(&root);
+}

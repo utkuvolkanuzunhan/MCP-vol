@@ -361,7 +361,10 @@ fn ts_raw_list_tools_handler_with_zod_to_json_schema_is_found() {
         sorted(search.required_parameters()),
         vec!["path", "pattern"]
     );
-    assert!(search.unresolved.is_empty());
+    // `PATH_GUIDANCE` lives outside this excerpt: a template with an unknown `${...}` part
+    // is unresolved as a whole, never a shortened text that rules would misread.
+    assert_eq!(search.unresolved, vec!["/description".to_string()]);
+    assert!(search.description.is_none());
     // Template description with `${CMD_PREFIX_DESCRIPTION}` interpolated.
     assert!(tools["get_config"]
         .description
@@ -530,4 +533,190 @@ fn read_only_tool_listing_what_it_does_not_modify_is_not_a_contradiction() {
         "{:?}",
         report.findings
     );
+}
+
+// ---------------------------------------------------------------------------
+// Scanner audit 2026-11-30: comments, raw strings and call text inside strings
+// ---------------------------------------------------------------------------
+
+fn names(tools: &[ToolSpec]) -> Vec<&str> {
+    let mut v: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+    v.sort_unstable();
+    v
+}
+
+#[test]
+fn rust_commented_out_tools_are_not_reported() {
+    let tools = scan("rust/comments_and_raw.rs");
+    assert_eq!(
+        tools.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["delete_doc", "raw_tool", "search_const", "search_docs"]
+    );
+}
+
+#[test]
+fn rust_raw_string_and_continued_descriptions_are_read() {
+    let tools = scan("rust/comments_and_raw.rs");
+    assert_eq!(
+        tools["search_docs"].description.as_deref(),
+        Some(r#"Searches documents by "query" and returns up to 20 [ranked] hits."#)
+    );
+    assert_eq!(
+        tools["delete_doc"].description.as_deref(),
+        Some("Deletes one document by id. Cannot be undone.")
+    );
+    assert_eq!(
+        tools["raw_tool"].description.as_deref(),
+        Some(r#"Reads a "quoted, raw" description, with commas."#)
+    );
+}
+
+#[test]
+fn rust_non_literal_description_is_unresolved_not_missing() {
+    let tools = scan("rust/comments_and_raw.rs");
+    let t = &tools["search_const"];
+    assert!(t.description.is_none());
+    assert_eq!(t.unresolved, vec!["/description".to_string()]);
+    let report = audit("rust/comments_and_raw.rs");
+    assert!(
+        !report.findings.iter().any(|f| f.code == "VOL001"),
+        "no tool here lacks a description: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn ts_call_text_inside_a_string_does_not_hide_real_tools() {
+    let src = r#"
+const help = "call server.tool( to register";
+server.tool("get_item", "Reads one item by id from the store.", {}, async () => ({}));
+"#;
+    let tools = scan_source_str("server.ts", src, SourceLanguage::TypeScript);
+    assert_eq!(names(&tools), vec!["get_item"]);
+}
+
+#[test]
+fn ts_template_parts_resolve_fully_or_not_at_all() {
+    let src = r#"
+const LIMIT = 50;
+server.tool("list_items", `Lists up to ${LIMIT} items.`, {}, async () => ({}));
+server.tool("concat_items", "Lists up to " + LIMIT + " items.", {}, async () => ({}));
+server.tool("half_known", `Reads ${UNKNOWN_HELP} items.`, {}, async () => ({}));
+for (const n of [1, 2]) {
+  server.tool(`dyn_${n}`, "Dynamic tool.", {}, async () => ({}));
+}
+"#;
+    let tools = scan_source_str("server.ts", src, SourceLanguage::TypeScript);
+    // `dyn_${n}` has no static name: no `dyn_` ghost tool.
+    assert_eq!(
+        names(&tools),
+        vec!["concat_items", "half_known", "list_items"]
+    );
+    let by: BTreeMap<&str, &ToolSpec> = tools.iter().map(|t| (t.name.as_str(), t)).collect();
+    assert_eq!(
+        by["list_items"].description.as_deref(),
+        Some("Lists up to 50 items.")
+    );
+    assert_eq!(
+        by["concat_items"].description.as_deref(),
+        Some("Lists up to 50 items.")
+    );
+    assert!(by["half_known"].description.is_none());
+    assert_eq!(
+        by["half_known"].unresolved,
+        vec!["/description".to_string()]
+    );
+}
+
+#[test]
+fn go_call_text_inside_a_string_does_not_hide_real_tools() {
+    let src = r#"package main
+
+const help = "use mcp.NewTool( to add tools"
+
+func main() {
+	u := mcp.NewTool("stat_file", mcp.WithDescription("Returns size and mode of one file."))
+	_ = u
+}
+"#;
+    let tools = scan_source_str("main.go", src, SourceLanguage::Go);
+    assert_eq!(names(&tools), vec!["stat_file"]);
+}
+
+#[test]
+fn go_multiline_raw_string_constant_is_read() {
+    let src = "package main\n\nconst longDesc = `Reads one file from disk.\nReturns its text.`\n\nfunc main() {\n\tt := mcp.NewTool(\"read_file\", mcp.WithDescription(longDesc))\n\t_ = t\n}\n";
+    let tools = scan_source_str("main.go", src, SourceLanguage::Go);
+    assert_eq!(names(&tools), vec!["read_file"]);
+    assert_eq!(
+        tools[0].description.as_deref(),
+        Some("Reads one file from disk.\nReturns its text.")
+    );
+}
+
+#[test]
+fn go_unknown_description_is_unresolved_not_missing() {
+    let src = "package main\n\nfunc main() {\n\tt := mcp.NewTool(\"read_file\", mcp.WithDescription(docs.ReadFile))\n\t_ = t\n}\n";
+    let tools = scan_source_str("main.go", src, SourceLanguage::Go);
+    assert_eq!(tools[0].unresolved, vec!["/description".to_string()]);
+}
+
+#[test]
+fn python_decorators_inside_strings_and_non_mcp_agents_are_skipped() {
+    let src = r#""""Example usage:
+
+@app.tool()
+def fake_tool():
+    pass
+"""
+from pydantic_ai import Agent
+
+agent = Agent("model")
+
+@agent.tool
+def agent_helper(ctx) -> str:
+    """Helper for an agent, not an MCP tool."""
+    return ""
+"#;
+    assert!(scan_source_str("agent.py", src, SourceLanguage::Python).is_empty());
+}
+
+#[test]
+fn python_mcp_receivers_bound_here_or_imported_are_kept() {
+    let bound = r#"from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("demo")
+
+@mcp.tool()
+def get_status() -> str:
+    """Reads the cluster status and returns it as JSON."""
+    return ""
+"#;
+    let imported = r#"from .server import mcp
+
+@mcp.tool()
+def get_status() -> str:
+    """Reads the cluster status and returns it as JSON."""
+    return ""
+"#;
+    for src in [bound, imported] {
+        let tools = scan_source_str("tools.py", src, SourceLanguage::Python);
+        assert_eq!(names(&tools), vec!["get_status"]);
+    }
+}
+
+#[test]
+fn scanned_directory_prefix_is_kept_in_source_locations() {
+    // `scan <dir>` reports paths as `<dir>/<file>`, like `scan <dir>/<file>` does, so SARIF
+    // URIs resolve from the repository root in CI.
+    let dir = fixture("rust");
+    let report = scan_path(&dir).expect("fixture scans");
+    let expected_prefix = format!("{}/", dir.to_string_lossy().replace('\\', "/"));
+    for tool in &report.tools {
+        let file = &tool.source_location.as_ref().expect("location").file;
+        assert!(
+            file.starts_with(&expected_prefix),
+            "{file} should start with {expected_prefix}"
+        );
+    }
 }

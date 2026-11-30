@@ -45,6 +45,8 @@ pub(crate) fn scan(file_path: &str, src: &str) -> Vec<ToolSpec> {
     let ev = Eval { syms: &syms };
     let bytes = masked.as_bytes();
     let mut tools = Vec::new();
+    let in_string = string_bytes(&masked);
+    let modules = imported_modules(&masked);
 
     let mut line_start = 0usize;
     while line_start < masked.len() {
@@ -55,13 +57,14 @@ pub(crate) fn scan(file_path: &str, src: &str) -> Vec<ToolSpec> {
         let indent = line.len() - line.trim_start().len();
         let at = line_start + indent;
         let next_line = line_end + 1;
-        if bytes.get(at) != Some(&b'@') {
+        // A `@app.tool()` line inside a docstring or other string is an example, not code.
+        if bytes.get(at) != Some(&b'@') || in_string.get(at).copied().unwrap_or(false) {
             line_start = next_line;
             continue;
         }
         let (dec_name_end, dec_name) = dotted_name(&masked, at + 1);
         let is_tool = dec_name == "tool" || dec_name.ends_with(".tool");
-        if !is_tool {
+        if !is_tool || !is_mcp_receiver(&syms, dec_name, &modules) {
             line_start = next_line;
             continue;
         }
@@ -667,6 +670,63 @@ fn function_return(src: &str, def_pos: usize, def_indent: usize) -> Option<Strin
 // ---------------------------------------------------------------------------
 
 /// Blanks `#` comments outside strings, keeping byte offsets and newlines.
+/// `true` for every byte inside a string literal (quotes included), for comment-masked text.
+fn string_bytes(masked: &str) -> Vec<bool> {
+    let bytes = masked.as_bytes();
+    let mut out = vec![false; bytes.len()];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'"' | b'\'') {
+            let end = string_literal_at(masked, i).map_or(bytes.len(), |(_, end)| end);
+            for o in out.iter_mut().take(end).skip(i) {
+                *o = true;
+            }
+            i = end.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The top-level module names a file imports (`import mcp.types` and `from fastmcp import
+/// FastMCP` give `mcp` and `fastmcp`).
+fn imported_modules(masked: &str) -> Vec<&str> {
+    masked
+        .lines()
+        .filter_map(|line| {
+            let t = line.trim_start();
+            let rest = t
+                .strip_prefix("from ")
+                .or_else(|| t.strip_prefix("import "))?;
+            rest.split([' ', '.', ',']).next().filter(|m| !m.is_empty())
+        })
+        .collect()
+}
+
+/// Server constructors whose `.tool` decorator registers an MCP tool.
+const MCP_SERVER_CTORS: &[&str] = &["FastMCP", "MCPServer", "Server", "MCP"];
+
+/// `@agent.tool` (pydantic-ai) and other frameworks also use a `.tool` decorator. A receiver
+/// bound in this file to a call of some other constructor (`agent = Agent(...)`) is not an
+/// MCP server, and neither is an unbound one in a file that imports `pydantic_ai` but not
+/// the MCP SDK. A receiver imported from another module (`from .server import mcp`) is kept.
+fn is_mcp_receiver(syms: &Symbols, dec_name: &str, modules: &[&str]) -> bool {
+    let Some((receiver, _)) = dec_name.rsplit_once('.') else {
+        return true;
+    };
+    let imports_mcp = modules.iter().any(|m| matches!(*m, "mcp" | "fastmcp"));
+    match syms.values.get(receiver) {
+        Some(Some(expr)) if expr.contains('(') => {
+            let callee = expr.split('(').next().unwrap_or("").trim();
+            let last = callee.rsplit('.').next().unwrap_or(callee);
+            MCP_SERVER_CTORS.contains(&last)
+        }
+        Some(_) => true,
+        None => imports_mcp || !modules.contains(&"pydantic_ai"),
+    }
+}
+
 fn mask_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = bytes.to_vec();
