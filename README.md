@@ -291,7 +291,7 @@ Using the badge in a public project? You can add it to [`USED_BY.md`](USED_BY.md
 | `VOL016` | Contextual Completeness | `warn` | `empty-or-untyped-output-schema` | Declared `outputSchema` is an empty `{"type":"object"}` stub |
 | `VOL017` | Contextual Completeness | `warn` | `inconsistent-naming-convention` | Violates MCP SEP-986 charset or mixes `snake_case`/`camelCase`/`kebab-case` |
 | `VOL018` | Behavioral Transparency | `warn` | `unbounded-list-or-search` | List/search/query tool lacks pagination/limit param and states no result cap |
-| `VOL019` | Behavioral Transparency | `error` | `coercive-routing-or-hidden-directive` | Hidden zero-width/BiDi Unicode, XML/HTML directives, or coercive routing overrides (caps Behavior to 1.0) |
+| `VOL019` | Behavioral Transparency | `error` | `coercive-routing-or-hidden-directive` | Hidden zero-width/BiDi/tag-block Unicode, XML/HTML directives, or coercive routing overrides (caps Behavior to 1.0) |
 | `VOL020` | Parameter Semantics | `error` | `incompatible-or-broken-input-schema` | Non-object root `inputSchema`, root `oneOf`/`anyOf`/`allOf`, or external/unresolvable `$ref` |
 | `VOL021` | Parameter Semantics | `error` | `unsatisfiable-schema-constraint` | `required` references undeclared property, empty `enum: []`, or inverted min/max bounds |
 | `VOL022` | Contextual Completeness | `warn` | `duplicate-or-placeholder-description` | Unfinished `TODO`/`TBD`/`{{template}}` placeholders or verbatim duplicate descriptions across distinct tools |

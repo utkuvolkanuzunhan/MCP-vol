@@ -182,6 +182,25 @@ pub(crate) fn char_trigrams(text: &str) -> BTreeSet<String> {
     grams
 }
 
+/// `true` when `needle` occurs in `haystack` at the start of a word, i.e. not preceded by a
+/// letter (`rate` matches "rate-limited" but not "generates"; digits may precede, as in
+/// "500ms"). With `whole_word`, the match must not be followed by a letter either, which keeps
+/// short cues like `ms` or `iso` from matching inside "msg" or "isolated".
+pub(crate) fn contains_at_word_start(haystack: &str, needle: &str, whole_word: bool) -> bool {
+    haystack.match_indices(needle).any(|(i, _)| {
+        let starts_word = haystack[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphabetic());
+        let ends_word = !whole_word
+            || haystack[i + needle.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphabetic());
+        starts_word && ends_word
+    })
+}
+
 /// Detects whether a keyword appears in `haystack_lower` WITHOUT an immediately preceding negation.
 pub(crate) fn contains_non_negated_term(haystack_lower: &str, term: &str) -> bool {
     // A negation never reaches past the end of its sentence or clause.
@@ -309,6 +328,17 @@ mod tests {
         assert_eq!(canonicalize_term("find"), canonicalize_term("search"));
         assert_eq!(canonicalize_term("documents"), canonicalize_term("docs"));
         assert_eq!(canonicalize_term("remove"), canonicalize_term("delete"));
+    }
+
+    #[test]
+    fn word_start_matching() {
+        assert!(contains_at_word_start("rate-limited to 10", "rate", false));
+        assert!(!contains_at_word_start("generates a report", "rate", false));
+        assert!(contains_at_word_start("unix time in 500ms", "ms", true));
+        assert!(!contains_at_word_start("only items", "ms", true));
+        assert!(!contains_at_word_start("send a msg", "ms", true));
+        assert!(contains_at_word_start("iso-8601 date", "iso", true));
+        assert!(!contains_at_word_start("for the comparison", "iso", true));
     }
 
     #[test]

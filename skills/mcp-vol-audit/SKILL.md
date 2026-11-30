@@ -33,7 +33,7 @@ Use `mcp-vol` (`npx mcp-vol`, `uvx mcp-vol`, `cargo binstall mcp-vol-cli` or `ca
    # Or inspect patches read-only over stdio / HTTP:
    mcp-vol patch --stdio "<server-command>" --compact
    ```
-   Apply `high`-confidence patches directly (`VOL006`, `VOL016`, `VOL020`, `VOL021`); review `medium`-confidence patches (`VOL007`, `VOL017`, `VOL018`) against handler behavior.
+   Apply `high`-confidence patches directly (`VOL006`, `VOL016`, `VOL020`); review `medium`-confidence patches (`VOL007`, `VOL017`, `VOL018`, `VOL021`) against handler behavior.
 
 4. **Generate a prioritized worst-tool-first checklist for prose & schema edits:**
    ```bash

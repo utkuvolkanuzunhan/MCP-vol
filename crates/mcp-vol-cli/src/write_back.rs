@@ -49,27 +49,38 @@ pub fn merge_fixed_tools(
         };
         let old = to_object(old)?;
         let new = to_object(new)?;
-        merge_changed_keys(slot, &old, &new, true);
+        merge_changed_keys(slot, &old, &new, Level::Tool);
     }
 
     // Preferred: splice only the changed values into the original text, keeping the user's
     // formatting everywhere else. Fallback: re-serialize the order-preserving tree.
-    if let Some(spliced) = splice::apply(text, &original, &doc) {
-        return Ok(format!("{bom}{spliced}"));
-    }
-    let compact = !text.trim().contains('\n');
-    let body = if compact {
-        serde_json::to_string(&doc)
-    } else {
-        serde_json::to_string_pretty(&doc)
-    }
-    .map_err(|e| e.to_string())?;
-    let newline = if text.ends_with('\n') || !compact {
-        "\n"
-    } else {
-        ""
+    let body = match splice::apply(text, &original, &doc) {
+        Some(spliced) => spliced,
+        None => {
+            let compact = !text.trim().contains('\n');
+            let body = if compact {
+                serde_json::to_string(&doc)
+            } else {
+                serde_json::to_string_pretty(&doc)
+            }
+            .map_err(|e| e.to_string())?;
+            let newline = if text.ends_with('\n') || !compact {
+                "\n"
+            } else {
+                ""
+            };
+            format!("{body}{newline}")
+        }
     };
-    Ok(format!("{bom}{body}{newline}"))
+
+    // The file must read back as exactly the fixed catalog the report was computed from;
+    // otherwise the report would claim a score the file on disk does not have.
+    let reread = Catalog::from_mcp_json(&body)
+        .map_err(|e| format!("the fixed catalog would not read back ({e})"))?;
+    if reread.tools() != after.tools() {
+        return Err("the fixed catalog would not read back as the repaired tools".into());
+    }
+    Ok(format!("{bom}{body}"))
 }
 
 /// Order-preserving JSON tree (objects keep their keys in document order).
@@ -221,6 +232,47 @@ fn to_object(tool: &mcp_vol::ToolSpec) -> Result<Map<String, Value>, String> {
     }
 }
 
+/// Where in a tool object a key sits; only tool and annotation members have parser aliases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Tool,
+    Annotations,
+    Other,
+}
+
+/// Alternative spellings `ToolSpec` accepts for tool-level members (see `mcp_vol::ToolSpec`).
+const TOOL_ALIASES: &[(&str, &[&str])] = &[
+    ("inputSchema", &["input_schema"]),
+    ("outputSchema", &["output_schema"]),
+    ("sourceLocation", &["source_location"]),
+    ("sourceServer", &["source_server"]),
+];
+
+/// Alternative spellings `ToolHints` accepts for annotation members.
+const ANNOTATION_ALIASES: &[(&str, &[&str])] = &[
+    ("readOnlyHint", &["read_only_hint", "read_only"]),
+    ("destructiveHint", &["destructive_hint", "destructive"]),
+    ("idempotentHint", &["idempotent_hint", "idempotent"]),
+    ("openWorldHint", &["open_world_hint", "open_world"]),
+];
+
+/// The spelling of `key` the user's document already uses at this level, so an edit replaces
+/// `read_only_hint` instead of adding a second, conflicting `readOnlyHint` beside it.
+fn user_spelling(slot: &[(String, Node)], key: &str, level: Level) -> String {
+    let table = match level {
+        Level::Tool => TOOL_ALIASES,
+        Level::Annotations => ANNOTATION_ALIASES,
+        Level::Other => &[],
+    };
+    if !contains(slot, key) {
+        let aliases = table.iter().find(|(k, _)| *k == key).map(|(_, a)| *a);
+        if let Some(alias) = aliases.into_iter().flatten().find(|a| contains(slot, a)) {
+            return (*alias).to_string();
+        }
+    }
+    key.to_string()
+}
+
 /// Writes keys whose value differs between `old` and `new` into `slot`, keeping key order.
 /// Objects present on both sides are merged recursively, so unknown fields inside them (e.g.
 /// vendor annotation keys or schema `x-*` keys) survive and untouched keys keep their place.
@@ -228,7 +280,7 @@ fn merge_changed_keys(
     slot: &mut Vec<(String, Node)>,
     old: &Map<String, Value>,
     new: &Map<String, Value>,
-    tool_level: bool,
+    level: Level,
 ) {
     let mut keys: Vec<&String> = old.keys().chain(new.keys()).collect();
     keys.sort();
@@ -238,15 +290,12 @@ fn merge_changed_keys(
         if before == after {
             continue;
         }
-        // The parser accepts `input_schema` as an alias; keep the user's spelling.
-        let target = if tool_level
-            && key == "inputSchema"
-            && !contains(slot, "inputSchema")
-            && contains(slot, "input_schema")
-        {
-            "input_schema".to_string()
+        // The parser accepts snake_case aliases; keep the user's spelling.
+        let target = user_spelling(slot, key, level);
+        let child_level = if level == Level::Tool && key == "annotations" {
+            Level::Annotations
         } else {
-            key.clone()
+            Level::Other
         };
         match after {
             Some(Value::Object(after_obj)) => {
@@ -254,7 +303,7 @@ fn merge_changed_keys(
                 let before_obj = before.and_then(Value::as_object).unwrap_or(&empty);
                 match get_mut(slot, &target) {
                     Some(Node::Object(existing)) => {
-                        merge_changed_keys(existing, before_obj, after_obj, false);
+                        merge_changed_keys(existing, before_obj, after_obj, child_level);
                     }
                     _ => insert(slot, target, Node::from(&Value::Object(after_obj.clone()))),
                 }
@@ -640,6 +689,53 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains('\n'));
+    }
+
+    /// The written file must parse again and audit exactly like the fixed catalog.
+    fn assert_reparses_to_fixed(raw: &str, out: &str) {
+        let before = Catalog::from_mcp_json(raw).unwrap();
+        let (after, _) = apply_patches(&before, &AuditConfig::default(), PatchConfidence::Medium);
+        let reread = Catalog::from_mcp_json(out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+        assert_eq!(reread.tools(), after.tools(), "{out}");
+    }
+
+    #[test]
+    fn keeps_snake_case_annotation_and_output_schema_spellings() {
+        let raw = r#"{"tools":[{"name":"delete_index","description":"Deletes the search index permanently.",
+            "input_schema":{"type":"object","properties":{}},
+            "output_schema":{"type":"object"},
+            "annotations":{"read_only_hint":true,"destructive_hint":false}}]}"#;
+        let out = fix(raw);
+        assert_reparses_to_fixed(raw, &out);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let tool = &v["tools"][0];
+        assert_eq!(tool["annotations"]["read_only_hint"], false, "{out}");
+        assert!(tool["annotations"].get("readOnlyHint").is_none(), "{out}");
+        assert!(tool.get("output_schema").is_none(), "{out}");
+        assert!(tool.get("outputSchema").is_none(), "{out}");
+    }
+
+    #[test]
+    fn keeps_short_annotation_aliases() {
+        let raw = r#"[{"name":"get_cache_stats","description":"Removes expired entries from the cache.",
+            "inputSchema":{"type":"object"},"annotations":{"destructive":false,"idempotent":true}}]"#;
+        let out = fix(raw);
+        assert_reparses_to_fixed(raw, &out);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v[0]["annotations"]["destructive"], true, "{out}");
+        assert!(
+            v[0]["annotations"].get("destructiveHint").is_none(),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn snake_case_input_schema_receives_schema_patches() {
+        let raw = r#"[{"name":"list_items","description":"Lists every inventory item stored locally.",
+            "input_schema":{"type":"array"}}]"#;
+        let out = fix(raw);
+        assert_reparses_to_fixed(raw, &out);
+        assert!(!out.contains("\"inputSchema\""), "{out}");
     }
 
     #[test]

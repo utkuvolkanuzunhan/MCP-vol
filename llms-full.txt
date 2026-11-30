@@ -171,9 +171,9 @@ Scoring scale: `1.0–5.0` across 6 dimensions (`purpose_clarity`, `usage_guidel
 | `VOL016` | `warn` | `contextual_completeness` | **Yes (High)** | Declared `outputSchema` is an empty `{"type":"object"}` stub |
 | `VOL017` | `warn` | `contextual_completeness` | **Yes (Medium)** | Violates SEP-986 charset or mixes `snake_case`/`camelCase`/`kebab-case` |
 | `VOL018` | `warn` | `behavioral_transparency` | **Yes (Medium)** | List/search/query tool lacks pagination/limit param and states no cap |
-| `VOL019` | `error` | `behavioral_transparency` | Prose | Hidden zero-width/BiDi Unicode, XML/HTML directives, or coercive routing overrides (caps Behavior to 1.0) |
+| `VOL019` | `error` | `behavioral_transparency` | Prose | Hidden zero-width/BiDi/tag-block Unicode, XML/HTML directives, or coercive routing overrides (caps Behavior to 1.0) |
 | `VOL020` | `error` | `parameter_semantics` | **Yes (High)** | Non-object root `inputSchema`, root `oneOf`/`anyOf`/`allOf`, or external/unresolvable `$ref` |
-| `VOL021` | `error` | `parameter_semantics` | **Yes (High)** | Dangling `required` entry, empty `enum: []`, or inverted min/max bounds |
+| `VOL021` | `error` | `parameter_semantics` | **Yes (Medium, dangling `required` only)** | Dangling `required` entry, empty `enum: []`, or inverted min/max bounds |
 | `VOL022` | `warn` | `contextual_completeness` | Prose | `TODO`/`TBD`/`FIXME`/`{{...}}` placeholders or verbatim duplicate descriptions across distinct tools |
 | `VOL023` | `warn` | `conciseness` | Prose | Excessive schema complexity (>12 parameters or >4 nesting depth) |
 | `VOL024` | `info` | `behavioral_transparency` | Prose | Missing typed `outputSchema` and prose return/output contract |

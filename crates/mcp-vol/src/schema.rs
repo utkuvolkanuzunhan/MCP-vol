@@ -21,8 +21,13 @@ pub(crate) struct SchemaParam<'a> {
     pub(crate) name: String,
     /// RFC 6901 JSON Pointer suffix relative to `/tools/<tool>/inputSchema`.
     pub(crate) pointer_suffix: String,
-    /// Resolved JSON Schema object for this parameter.
+    /// JSON Schema object for this parameter's documentation: the property itself when it
+    /// carries a `description` (even next to a `$ref`), otherwise the `$ref` target.
     pub(crate) schema: &'a Map<String, Value>,
+    /// The `$ref` target when the property is a resolvable local `$ref`, otherwise the
+    /// property itself. Type and constraint checks read both this and [`Self::schema`], so
+    /// `{"$ref": "#/$defs/Status", "description": "..."}` still has the target's `type`/`enum`.
+    pub(crate) resolved: &'a Map<String, Value>,
     /// Whether this parameter is listed in its parent object's `required` array.
     pub(crate) is_required: bool,
 }
@@ -183,6 +188,7 @@ fn walk_object<'a>(
             name: prop_name.clone(),
             pointer_suffix: ptr.clone(),
             schema: effective_schema,
+            resolved: resolved_obj,
             is_required: required.contains(prop_name.as_str()),
         });
 
@@ -227,7 +233,12 @@ fn resolve_local_ref<'a>(
     if pointer.is_empty() {
         return Some(root);
     }
-    let trimmed = pointer.strip_prefix('/')?;
+    let Some(trimmed) = pointer.strip_prefix('/') else {
+        // `#name` is a plain-name fragment: a subschema declaring `"$anchor": "name"`
+        // (or, in drafts before 2019-09, `"$id": "#name"`).
+        let mut budget = MAX_SCHEMA_NODE_VISITS;
+        return find_anchor(root, pointer, &mut budget);
+    };
     let mut current_map = root;
     let mut parts = trimmed.split('/').peekable();
     while let Some(raw_seg) = parts.next() {
@@ -237,6 +248,40 @@ fn resolve_local_ref<'a>(
             return next_val.as_object();
         }
         current_map = next_val.as_object()?;
+    }
+    None
+}
+
+/// Depth-first search for the subschema whose `$anchor` (or legacy `$id: "#name"`) is `name`.
+fn find_anchor<'a>(
+    node: &'a Map<String, Value>,
+    name: &str,
+    budget: &mut usize,
+) -> Option<&'a Map<String, Value>> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let anchor = node.get("$anchor").and_then(Value::as_str);
+    let legacy_id = node
+        .get("$id")
+        .and_then(Value::as_str)
+        .and_then(|id| id.strip_prefix('#'));
+    if anchor == Some(name) || legacy_id == Some(name) {
+        return Some(node);
+    }
+    for value in node.values() {
+        let found = match value {
+            Value::Object(child) => find_anchor(child, name, budget),
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_object)
+                .find_map(|child| find_anchor(child, name, budget)),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
     }
     None
 }
@@ -400,7 +445,13 @@ fn inspect_node(
         let props = node.get("properties").and_then(Value::as_object);
         let has_combinator =
             node.contains_key("allOf") || node.contains_key("oneOf") || node.contains_key("anyOf");
-        if !has_combinator {
+        // A `required` name may be declared by a `patternProperties` regex; without a regex
+        // engine (core dependencies stay minimal) it cannot be proven undeclared, so no claim.
+        let has_pattern_properties = node
+            .get("patternProperties")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        if !has_combinator && !has_pattern_properties {
             for req in req_arr.iter().filter_map(Value::as_str) {
                 let declared = props.is_some_and(|m| m.contains_key(req));
                 if !declared {
