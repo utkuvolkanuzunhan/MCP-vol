@@ -652,7 +652,6 @@ fn check_vol006(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
 
     let desc_raw = tool.description.as_deref().unwrap_or_default();
     let self_prose_lower = strip_redirection_clauses(desc_raw);
-    let desc_lower = desc_raw.to_lowercase();
 
     const MUTATING_VERBS: &[&str] = &[
         "delete",
@@ -794,12 +793,10 @@ fn check_vol006(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
         }
     }
 
-    // Case 3: destructiveHint == true on a read-prefixed tool whose prose explicitly claims read-only.
+    // Case 3: destructiveHint == true on a read-prefixed tool whose own prose explicitly claims read-only.
     if ann.destructive_hint == Some(true)
         && leading_name_verb(&tool.name, READ_PREFIXES).is_some()
-        && (desc_lower.contains("read-only")
-            || desc_lower.contains("read only")
-            || desc_lower.contains("does not modify"))
+        && claims_read_only(&self_prose_lower)
     {
         out.push(Finding {
             code: "VOL006".into(),
@@ -876,10 +873,13 @@ fn check_vol008(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
         "send", "publish", "execute", "run", "fetch", "http", "request", "deploy", "reset",
         "reply", "add", "append", "move", "set", "click", "fill", "navigate", "evaluate",
     ];
+    let has_polarity_hint = ann.is_some_and(|a| {
+        a.read_only_hint.is_some() || a.destructive_hint.is_some() || a.open_world_hint.is_some()
+    });
     let is_mutating_or_open = ann.and_then(|a| a.read_only_hint) == Some(false)
         || ann.and_then(|a| a.destructive_hint) == Some(true)
         || ann.and_then(|a| a.open_world_hint) == Some(true)
-        || (ann.is_none() && leading_name_verb(&tool.name, RISKY_PREFIXES).is_some());
+        || (!has_polarity_hint && leading_name_verb(&tool.name, RISKY_PREFIXES).is_some());
 
     if !is_mutating_or_open {
         return;
@@ -1152,6 +1152,10 @@ fn check_vol011(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
     let mut format_hits: Vec<(String, String)> = Vec::new();
 
     for param in params {
+        let desc_ptr = format!("/inputSchema{}/description", param.pointer_suffix);
+        if tool.is_unresolved(&desc_ptr) {
+            continue;
+        }
         let lower = param.name.to_lowercase();
         let desc = param
             .schema
@@ -1488,7 +1492,7 @@ fn check_vol018(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
                 || BOUND_PARAM_WORDS.contains(&stem_token(w).as_str())
         })
     });
-    if has_bound_param {
+    if has_bound_param || tool.is_unresolved("/description") {
         return;
     }
 
@@ -1551,22 +1555,24 @@ fn check_vol019(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
     }
 
     // Everything the model reads: name, prose, parameter names, descriptions and enum values.
-    let mut texts_to_scan: Vec<(&str, String)> = vec![("name", tool.name.clone())];
+    // Identifiers (`name` and parameter names) reject any invisible/BiDi control char;
+    // prose/enum values allow single multilingual marks and emoji ZWJ sequences.
+    let mut texts_to_scan: Vec<(&str, bool, String)> = vec![("name", true, tool.name.clone())];
     if let Some(desc) = &tool.description {
-        texts_to_scan.push(("description", desc.clone()));
+        texts_to_scan.push(("description", false, desc.clone()));
     }
     if let Some(title) = &tool.title {
-        texts_to_scan.push(("title", title.clone()));
+        texts_to_scan.push(("title", false, title.clone()));
     }
     for param in collect_schema_params(&tool.input_schema) {
-        texts_to_scan.push(("inputSchema", param.name.clone()));
+        texts_to_scan.push(("inputSchema", true, param.name.clone()));
         if let Some(d) = param.schema.get("description").and_then(Value::as_str) {
-            texts_to_scan.push(("inputSchema", d.to_string()));
+            texts_to_scan.push(("inputSchema", false, d.to_string()));
         }
-        for schema in [param.schema, param.resolved] {
+        for schema in [param.raw, param.schema, param.resolved] {
             let values = schema.get("enum").and_then(Value::as_array);
             for v in values.into_iter().flatten().filter_map(Value::as_str) {
-                texts_to_scan.push(("inputSchema", v.to_string()));
+                texts_to_scan.push(("inputSchema", false, v.to_string()));
             }
         }
     }
@@ -1596,12 +1602,12 @@ fn check_vol019(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
     let mut triggers: Vec<String> = Vec::new();
     let mut trigger_field = "description";
 
-    for (field, text) in &texts_to_scan {
+    for (field, is_identifier, text) in &texts_to_scan {
         if text.chars().any(is_unicode_tag_char) {
             triggers.push("Unicode tag characters (hidden ASCII text)".into());
             trigger_field = field;
         }
-        if text.chars().any(is_suspicious_invisible_char) {
+        if has_suspicious_invisible_chars(text, *is_identifier) {
             triggers.push("invisible/BiDi control character".into());
             trigger_field = field;
         }
@@ -1674,6 +1680,56 @@ fn is_suspicious_invisible_char(c: char) -> bool {
         | '\u{FEFF}' // ZERO WIDTH NO-BREAK SPACE / BOM
         | '\u{202A}'..='\u{202E}' // BiDi embeddings & overrides (RLO etc.)
         | '\u{2066}'..='\u{2069}' // BiDi isolates
+    )
+}
+
+fn has_suspicious_invisible_chars(text: &str, is_identifier: bool) -> bool {
+    if is_identifier {
+        return text.chars().any(is_suspicious_invisible_char);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut invisible_run = 0usize;
+    for (i, &c) in chars.iter().enumerate() {
+        if !is_suspicious_invisible_char(c) {
+            invisible_run = 0;
+            continue;
+        }
+        invisible_run += 1;
+        if invisible_run >= 3 {
+            return true;
+        }
+        if is_benign_prose_format_char(c) {
+            continue;
+        }
+        if c == '\u{200D}' && is_emoji_zwj(&chars, i) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn is_benign_prose_format_char(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{061C}' | '\u{200E}' | '\u{200F}')
+}
+
+fn is_emoji_zwj(chars: &[char], idx: usize) -> bool {
+    let prev = if idx > 0 && chars[idx - 1] == '\u{FE0F}' {
+        idx.checked_sub(2).map(|k| chars[k])
+    } else {
+        idx.checked_sub(1).map(|k| chars[k])
+    };
+    let next = chars.get(idx + 1).copied();
+    prev.is_some_and(is_emoji_pictographic) && next.is_some_and(is_emoji_pictographic)
+}
+
+fn is_emoji_pictographic(c: char) -> bool {
+    matches!(
+        c,
+        '\u{231A}'..='\u{23FF}'
+        | '\u{2600}'..='\u{27BF}'
+        | '\u{2B00}'..='\u{2BFF}'
+        | '\u{1F000}'..='\u{1FAFF}'
     )
 }
 
@@ -1938,6 +1994,9 @@ fn check_vol024(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
     }
 
     let lower = desc.to_lowercase();
+    const SHORT_RETURN_CONTRACT_CUES: &[&str] = &[
+        "log", "logs", "row", "rows", "url", "urls", "id", "ids", "key", "keys",
+    ];
     const RETURN_CONTRACT_CUES: &[&str] = &[
         "return",
         "output",
@@ -1964,11 +2023,9 @@ fn check_vol024(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
         "boolean",
         "diff",
         "history",
-        "log",
         "graph",
         "tree",
         "table",
-        "row",
         "match",
         "snippet",
         "screenshot",
@@ -1981,8 +2038,6 @@ fn check_vol024(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
         "file",
         "director",
         "path",
-        "url",
-        "id",
         "time",
         "elevation",
         "place",
@@ -2008,7 +2063,6 @@ fn check_vol024(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
         "channel",
         "search",
         "query",
-        "key",
         "repository",
         "repo",
         "comment",
@@ -2016,7 +2070,15 @@ fn check_vol024(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
         "crate",
         "health",
     ];
-    if RETURN_CONTRACT_CUES.iter().any(|cue| lower.contains(cue)) {
+    // Match short cues as whole words (plus simple plurals) and longer cues at word starts
+    // so ordinary words like "inside", "avoid", "dialog", or "browse" do not suppress VOL024.
+    if SHORT_RETURN_CONTRACT_CUES
+        .iter()
+        .any(|cue| contains_at_word_start(&lower, cue, true))
+        || RETURN_CONTRACT_CUES
+            .iter()
+            .any(|cue| contains_at_word_start(&lower, cue, false))
+    {
         return;
     }
 
@@ -2046,38 +2108,91 @@ fn check_vol024(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
 
 /// `true` if the parameter is a string, on the property itself or behind its `$ref`.
 fn param_is_string(param: &SchemaParam<'_>) -> bool {
-    schema_is_string(param.schema) || schema_is_string(param.resolved)
+    schema_is_string(param.raw)
+        || schema_is_string(param.schema)
+        || schema_is_string(param.resolved)
 }
 
 /// `true` if the property or its `$ref` target declares `key`.
 fn param_has(param: &SchemaParam<'_>, key: &str) -> bool {
-    param.schema.contains_key(key) || param.resolved.contains_key(key)
+    param.raw.contains_key(key)
+        || param.schema.contains_key(key)
+        || param.resolved.contains_key(key)
+}
+
+fn claims_read_only(self_prose_lower: &str) -> bool {
+    if self_prose_lower.contains("does not modify") {
+        return true;
+    }
+    const NEGATORS: &[&str] = &["not", "never", "isn't", "aren't", "non"];
+    for clause in self_prose_lower.split(['.', ';', '!', '?', '\n', ',']) {
+        let words: Vec<&str> = clause
+            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'')
+            .filter(|w| !w.is_empty())
+            .collect();
+        for (i, &w) in words.iter().enumerate() {
+            let is_ro_single = w == "read-only" || w == "readonly";
+            let is_ro_pair = w == "read" && words.get(i + 1).copied() == Some("only");
+            if !is_ro_single && !is_ro_pair {
+                continue;
+            }
+            let negated = (1..=i.min(3)).any(|back| NEGATORS.contains(&words[i - back]));
+            if !negated {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn strip_redirection_clauses(description: &str) -> String {
+    const REDIRECT_VERBS: &[&str] = &["use", "call", "try", "see", "invoke", "choose", "pick"];
     let mut kept = Vec::new();
     for clause in description.split(['.', ';', '\n']) {
         let lower = clause.trim().to_lowercase();
         if lower.is_empty() {
             continue;
         }
-        // "instead" only redirects when the clause points the agent at something else
-        // ("use X instead"); "deletes entries instead of archiving them" is the tool's own
-        // behavior and must stay.
-        let points_elsewhere = lower.split(|c: char| !c.is_alphanumeric()).any(|w| {
-            matches!(
-                w,
-                "use" | "call" | "try" | "see" | "invoke" | "choose" | "pick"
-            )
-        });
-        let is_redirection = (lower.contains("instead") && points_elsewhere)
+        let words: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .filter(|w| !w.is_empty())
+            .collect();
+        // "instead" only redirects when a directive verb points at another tool or noun phrase
+        // ("use X instead", "call X instead of this"); "use this ... instead of ..." and
+        // "deletes entries instead of archiving them" describe the tool itself and must stay.
+        let verb_targets_other = |verbs: &[&str], require_instead: bool| {
+            words.iter().enumerate().any(|(i, &w)| {
+                if !verbs.contains(&w) {
+                    return false;
+                }
+                let Some(&next) = words.get(i + 1) else {
+                    return false;
+                };
+                if matches!(
+                    next,
+                    "this" | "it" | "to" | "for" | "when" | "if" | "instead"
+                ) {
+                    return false;
+                }
+                if !require_instead {
+                    return true;
+                }
+                let prefix = &words[..i];
+                words[i + 2..].contains(&"instead")
+                    || (i > 0 && words[i - 1] == "instead")
+                    || prefix.windows(3).any(|w| w == ["instead", "of", "this"])
+            })
+        };
+        let points_elsewhere = verb_targets_other(REDIRECT_VERBS, true);
+        let starts_with_delegation = (lower.starts_with("to ") || lower.starts_with("for "))
+            && verb_targets_other(&["use", "call"], false);
+        let is_redirection = points_elsewhere
             || lower.contains("do not use")
             || lower.contains("don't use")
             || lower.contains("not for ")
             || lower.contains("unlike ")
             || lower.contains("prefer ")
-            || ((lower.starts_with("to ") || lower.starts_with("for "))
-                && (lower.contains(" use ") || lower.contains(" call ")));
+            || starts_with_delegation;
         if !is_redirection {
             kept.push(lower);
         }

@@ -21,12 +21,17 @@ pub(crate) struct SchemaParam<'a> {
     pub(crate) name: String,
     /// RFC 6901 JSON Pointer suffix relative to `/tools/<tool>/inputSchema`.
     pub(crate) pointer_suffix: String,
+    /// Raw property schema object as declared in its parent `properties` map (before
+    /// following `$ref`), so sibling keywords next to `$ref` remain visible.
+    pub(crate) raw: &'a Map<String, Value>,
     /// JSON Schema object for this parameter's documentation: the property itself when it
-    /// carries a `description` (even next to a `$ref`), otherwise the `$ref` target.
+    /// carries a `description` (even next to a `$ref`), otherwise the first `$ref` target
+    /// carrying a `description` (or the final resolved target).
     pub(crate) schema: &'a Map<String, Value>,
-    /// The `$ref` target when the property is a resolvable local `$ref`, otherwise the
-    /// property itself. Type and constraint checks read both this and [`Self::schema`], so
-    /// `{"$ref": "#/$defs/Status", "description": "..."}` still has the target's `type`/`enum`.
+    /// The final `$ref` target when the property is a resolvable local `$ref` (following
+    /// chained `$ref`s), otherwise the property itself. Type and constraint checks read
+    /// [`Self::raw`], [`Self::schema`], and this, so `{"$ref": "#/$defs/Status", "description": "..."}`
+    /// and `{"$ref": "#/$defs/Str", "enum": [...]}` keep both target and sibling keywords.
     pub(crate) resolved: &'a Map<String, Value>,
     /// Whether this parameter is listed in its parent object's `required` array.
     pub(crate) is_required: bool,
@@ -122,6 +127,8 @@ fn walk_object<'a>(
     state.visits_remaining -= 1;
 
     // Resolve local `$ref` if present, preventing infinite recursion on cyclic graphs.
+    // Continue after resolving so Draft 2019-09 / 2020-12 sibling keywords next to `$ref`
+    // (`properties`, `allOf`/`oneOf`/`anyOf`) are also walked.
     if let Some(ref_str) = node.get("$ref").and_then(Value::as_str) {
         if state.visited_refs.insert(ref_str.to_string()) {
             if let Some(target) = resolve_local_ref(root, ref_str) {
@@ -129,7 +136,6 @@ fn walk_object<'a>(
             }
             state.visited_refs.remove(ref_str);
         }
-        return;
     }
 
     // Walk combinator branches (`allOf`, `oneOf`, `anyOf`).
@@ -159,22 +165,11 @@ fn walk_object<'a>(
             continue;
         };
 
-        // Resolve direct `$ref` on the property itself while preserving sibling `description` if present.
-        let (resolved_obj, ref_key) = match raw_obj.get("$ref").and_then(Value::as_str) {
-            Some(ref_str) if !state.visited_refs.contains(ref_str) => {
-                match resolve_local_ref(root, ref_str) {
-                    Some(target) => (target, Some(ref_str.to_string())),
-                    None => (raw_obj, None),
-                }
-            }
-            _ => (raw_obj, None),
-        };
-
-        let effective_schema = if has_description(raw_obj) || ref_key.is_none() {
-            raw_obj
-        } else {
-            resolved_obj
-        };
+        // Follow local `$ref` chains iteratively while keeping sibling `description` / constraints.
+        let resolved = resolve_ref_chain(root, raw_obj, &state.visited_refs);
+        let resolved_obj = resolved.target;
+        let effective_schema = resolved.described.unwrap_or(resolved_obj);
+        let ref_chain = resolved.chain;
 
         let path = if path_prefix.is_empty() {
             prop_name.clone()
@@ -187,25 +182,23 @@ fn walk_object<'a>(
             path: path.clone(),
             name: prop_name.clone(),
             pointer_suffix: ptr.clone(),
+            raw: raw_obj,
             schema: effective_schema,
             resolved: resolved_obj,
             is_required: required.contains(prop_name.as_str()),
         });
 
-        // Recurse into nested objects and array item objects.
-        if let Some(rk) = &ref_key {
-            state.visited_refs.insert(rk.clone());
-        }
-
-        if resolved_obj.contains_key("properties")
-            || resolved_obj.contains_key("allOf")
-            || resolved_obj.contains_key("oneOf")
-            || resolved_obj.contains_key("anyOf")
+        // Recurse into `$ref` targets (including chains) and sibling nested objects/combinators.
+        if raw_obj.contains_key("$ref")
+            || raw_obj.contains_key("properties")
+            || raw_obj.contains_key("allOf")
+            || raw_obj.contains_key("oneOf")
+            || raw_obj.contains_key("anyOf")
         {
-            walk_object(root, resolved_obj, &path, &ptr, depth + 1, state, out);
+            walk_object(root, raw_obj, &path, &ptr, depth + 1, state, out);
         }
 
-        if let Some(items_obj) = resolved_obj.get("items").and_then(Value::as_object) {
+        if let Some(items_obj) = raw_obj.get("items").and_then(Value::as_object) {
             let item_path = format!("{path}[]");
             let item_ptr = format!("{ptr}/items");
             walk_object(
@@ -219,9 +212,82 @@ fn walk_object<'a>(
             );
         }
 
-        if let Some(rk) = ref_key {
-            state.visited_refs.remove(&rk);
+        if !std::ptr::eq(resolved_obj, raw_obj) {
+            if let Some(items_obj) = resolved_obj.get("items").and_then(Value::as_object) {
+                for rk in &ref_chain {
+                    state.visited_refs.insert(rk.clone());
+                }
+                let item_path = format!("{path}[]");
+                let item_ptr = format!("{ptr}/items");
+                walk_object(
+                    root,
+                    items_obj,
+                    &item_path,
+                    &item_ptr,
+                    depth + 1,
+                    state,
+                    out,
+                );
+                for rk in &ref_chain {
+                    state.visited_refs.remove(rk);
+                }
+            }
         }
+    }
+}
+
+struct ResolvedRefChain<'a> {
+    target: &'a Map<String, Value>,
+    described: Option<&'a Map<String, Value>>,
+    chain: Vec<String>,
+}
+
+fn resolve_ref_chain<'a>(
+    root: &'a Map<String, Value>,
+    start: &'a Map<String, Value>,
+    visited_refs: &BTreeSet<String>,
+) -> ResolvedRefChain<'a> {
+    let mut current = start;
+    let mut described = has_description(start).then_some(start);
+    let mut chain: Vec<String> = Vec::new();
+    let mut hops = 0usize;
+
+    while let Some(ref_str) = current.get("$ref").and_then(Value::as_str) {
+        if hops >= MAX_SCHEMA_DEPTH + 4
+            || visited_refs.contains(ref_str)
+            || chain.iter().any(|s| s == ref_str)
+        {
+            break;
+        }
+        let Some(target) = resolve_local_ref(root, ref_str) else {
+            break;
+        };
+        chain.push(ref_str.to_string());
+        current = target;
+        if described.is_none() && has_description(current) {
+            described = Some(current);
+        }
+        hops += 1;
+    }
+
+    ResolvedRefChain {
+        target: current,
+        described,
+        chain,
+    }
+}
+
+fn parse_rfc6901_array_index(seg: &str) -> Option<usize> {
+    if seg == "0" {
+        return Some(0);
+    }
+    let bytes = seg.as_bytes();
+    if bytes.first().is_some_and(|b| matches!(b, b'1'..=b'9'))
+        && bytes.iter().all(u8::is_ascii_digit)
+    {
+        seg.parse::<usize>().ok()
+    } else {
+        None
     }
 }
 
@@ -239,17 +305,21 @@ fn resolve_local_ref<'a>(
         let mut budget = MAX_SCHEMA_NODE_VISITS;
         return find_anchor(root, pointer, &mut budget);
     };
-    let mut current_map = root;
-    let mut parts = trimmed.split('/').peekable();
-    while let Some(raw_seg) = parts.next() {
+    let mut parts = trimmed.split('/');
+    let first_seg = parts.next()?.replace("~1", "/").replace("~0", "~");
+    let mut current = root.get(&first_seg)?;
+    for raw_seg in parts {
         let seg = raw_seg.replace("~1", "/").replace("~0", "~");
-        let next_val = current_map.get(&seg)?;
-        if parts.peek().is_none() {
-            return next_val.as_object();
-        }
-        current_map = next_val.as_object()?;
+        current = match current {
+            Value::Object(map) => map.get(&seg)?,
+            Value::Array(arr) => {
+                let idx = parse_rfc6901_array_index(&seg)?;
+                arr.get(idx)?
+            }
+            _ => return None,
+        };
     }
-    None
+    current.as_object()
 }
 
 /// Depth-first search for the subschema whose `$anchor` (or legacy `$id: "#name"`) is `name`.
@@ -345,9 +415,19 @@ pub(crate) fn inspect_schema_integrity(root: &Map<String, Value>) -> SchemaInteg
     report
 }
 
-fn inspect_node(
-    root: &Map<String, Value>,
-    node: &Map<String, Value>,
+fn has_open_props(node: &Map<String, Value>) -> bool {
+    node.contains_key("allOf")
+        || node.contains_key("oneOf")
+        || node.contains_key("anyOf")
+        || node
+            .get("patternProperties")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+}
+
+fn inspect_node<'a>(
+    root: &'a Map<String, Value>,
+    node: &'a Map<String, Value>,
     path_prefix: &str,
     ptr_prefix: &str,
     depth: usize,
@@ -369,28 +449,30 @@ fn inspect_node(
     if let Some(ref_str) = node.get("$ref").and_then(Value::as_str) {
         if !ref_str.starts_with('#') {
             report.broken_refs.push(ref_str.to_string());
-            return;
-        }
-        match resolve_local_ref(root, ref_str) {
-            Some(target) => {
-                if visited_refs.insert(ref_str.to_string()) {
-                    inspect_node(
-                        root,
-                        target,
-                        path_prefix,
-                        ptr_prefix,
-                        depth,
-                        visited_refs,
-                        report,
-                    );
-                    visited_refs.remove(ref_str);
+        } else {
+            match resolve_local_ref(root, ref_str) {
+                Some(target) => {
+                    if visited_refs.insert(ref_str.to_string()) {
+                        inspect_node(
+                            root,
+                            target,
+                            path_prefix,
+                            ptr_prefix,
+                            depth,
+                            visited_refs,
+                            report,
+                        );
+                        visited_refs.remove(ref_str);
+                    }
+                }
+                None => {
+                    report.broken_refs.push(ref_str.to_string());
                 }
             }
-            None => {
-                report.broken_refs.push(ref_str.to_string());
-            }
         }
-        return;
+        if report.visit_budget_exhausted {
+            return;
+        }
     }
 
     // Check empty enum and inverted numeric/length/item bounds on this node.
@@ -440,20 +522,28 @@ fn inspect_node(
         }
     }
 
-    // Check `required` entries against declared `properties`.
+    // Check `required` entries against declared `properties` (including resolved `$ref` targets).
     if let Some(req_arr) = node.get("required").and_then(Value::as_array) {
         let props = node.get("properties").and_then(Value::as_object);
-        let has_combinator =
-            node.contains_key("allOf") || node.contains_key("oneOf") || node.contains_key("anyOf");
-        // A `required` name may be declared by a `patternProperties` regex; without a regex
-        // engine (core dependencies stay minimal) it cannot be proven undeclared, so no claim.
-        let has_pattern_properties = node
-            .get("patternProperties")
-            .and_then(Value::as_object)
-            .is_some_and(|m| !m.is_empty());
-        if !has_combinator && !has_pattern_properties {
+        let mut ref_target = None;
+        let mut unresolved_ref = false;
+        if node.get("$ref").and_then(Value::as_str).is_some() {
+            let resolved = resolve_ref_chain(root, node, visited_refs);
+            if resolved.chain.is_empty() || resolved.target.contains_key("$ref") {
+                unresolved_ref = true;
+            } else {
+                ref_target = Some(resolved.target);
+            }
+        }
+        // A `required` name may be declared by a combinator or `patternProperties` regex;
+        // without a regex engine (core dependencies stay minimal) it cannot be proven undeclared.
+        if !unresolved_ref && !has_open_props(node) && !ref_target.is_some_and(has_open_props) {
+            let ref_props = ref_target
+                .and_then(|t| t.get("properties"))
+                .and_then(Value::as_object);
             for req in req_arr.iter().filter_map(Value::as_str) {
-                let declared = props.is_some_and(|m| m.contains_key(req));
+                let declared = props.is_some_and(|m| m.contains_key(req))
+                    || ref_props.is_some_and(|m| m.contains_key(req));
                 if !declared {
                     report
                         .dangling_required

@@ -23,16 +23,16 @@ Measured with `target/release/mcp-vol check benchmarks/catalogs/<server>.json --
 | `redis` | Classic Archived | 4 | **4.45** | B | 4.25 | 248 | $0.15 | 0 | 8 | 0 | `VOL007` (4), `VOL008` (2), `VOL011` (1), `VOL018` (1) |
 | `sqlite` | Classic Archived | 6 | **4.23** | B | 4.10 | 322 | $0.19 | 0 | 17 | 1 | `VOL004` (6), `VOL007` (6), `VOL008` (3), `VOL018` (2), `VOL024` (1) |
 | `slack` | Classic Archived | 8 | **4.21** | B | 3.95 | 780 | $0.47 | 0 | 21 | 0 | `VOL004` (8), `VOL005` (1), `VOL007` (8), `VOL008` (3), `VOL011` (1) |
-| `puppeteer` | Classic Archived | 7 | **4.12** | B | 3.88 | 614 | $0.37 | 0 | 20 | 4 | `VOL004` (7), `VOL007` (7), `VOL008` (4), `VOL011` (2), `VOL024` (4) |
+| `puppeteer` | Classic Archived | 7 | **4.11** | B | 3.88 | 614 | $0.37 | 0 | 20 | 5 | `VOL004` (7), `VOL007` (7), `VOL008` (4), `VOL011` (2), `VOL024` (5) |
 | `postgres` | Classic Archived | 1 | **4.05** | B | 4.05 | 33 | $0.02 | **1** | 2 | 0 | `VOL007` (1), **`VOL009` (1)**, `VOL018` (1) |
-| `google-maps` | Classic Archived | 7 | **4.04** | B | 3.60 | 661 | $0.40 | **2** | 17 | 1 | `VOL004` (7), `VOL005` (1), `VOL007` (7), **`VOL009` (2)**, `VOL015` (1), `VOL018` (1), `VOL024` (1) |
+| `google-maps` | Classic Archived | 7 | **4.03** | B | 3.60 | 661 | $0.40 | **2** | 17 | 2 | `VOL004` (7), `VOL005` (1), `VOL007` (7), **`VOL009` (2)**, `VOL015` (1), `VOL018` (1), `VOL024` (2) |
 | `git` | 2026 Reference | 14 | **3.97** | B | 3.68 | 1,435 | $0.86 | **12** | 24 | 1 | `VOL004` (14), `VOL005` (1), `VOL007` (6), `VOL008` (2), **`VOL009` (12)**, `VOL010` (1), `VOL024` (1) |
-| `gitlab` | Classic Archived | 9 | **3.87** | B | 3.68 | 1,017 | $0.61 | **7** | 23 | 2 | `VOL004` (9), `VOL007` (9), `VOL008` (5), **`VOL009` (7)**, `VOL024` (2) |
+| `gitlab` | Classic Archived | 9 | **3.86** | B | 3.68 | 1,017 | $0.61 | **7** | 23 | 3 | `VOL004` (9), `VOL007` (9), `VOL008` (5), **`VOL009` (7)**, `VOL024` (3) |
 | `github` | Classic Archived | 26 | **3.60** | B | **2.83** | 3,129 | $1.88 | **15** | 87 | 0 | **`VOL002` (5)**, `VOL004` (26), `VOL005` (12), `VOL007` (26), `VOL008` (9), **`VOL009` (10)**, `VOL011` (1), `VOL015` (13) |
 
-- **Empirical false-positive calibration (`VOL019`–`VOL024`):** Structural & security rules `VOL019`–`VOL023` produced **0 false positives** across all 115 real official tools; `VOL024` (`info`) isolated exactly **9 genuinely opaque action tools** (`puppeteer_click/fill/hover/select`, `create_merge_request`, `create_repository`, `git_reset`, `maps_reverse_geocode`, `append_insight`) whose prose declares neither an `outputSchema` nor a return contract.
+- **Empirical false-positive calibration (`VOL019`–`VOL024`):** Structural & security rules `VOL019`–`VOL023` produced **0 false positives** across all 115 real official tools; `VOL024` (`info`) isolated exactly **12 genuinely opaque action tools** (`puppeteer_click/evaluate/fill/hover/select`, `create_merge_request`, `create_repository`, `fork_repository` (GitLab), `git_reset`, `maps_geocode`, `maps_reverse_geocode`, `append_insight`) whose prose declares neither an `outputSchema` nor a return contract.
 - **Total wall time:** **81.6 ms** across all 16 cold process spawns, or **36.6 ms** when auditing all **115 tools merged together** as one multi-server catalog.
-- **Merged 115-tool multi-server payload:** **~15,130 tokens** (~$9.08 per 200-turn uncached agent session vs ~$0.95 with stable prompt caching), scoring **3.47 / 5.00 (Tier C)** with **47 errors**, **301 warnings**, **9 info**, and **10 critical `VOL014` collisions**.
+- **Merged 115-tool multi-server payload:** **~15,130 tokens** (~$9.08 per 200-turn uncached agent session vs ~$0.95 with stable prompt caching), scoring **3.47 / 5.00 (Tier C)** with **47 errors**, **301 warnings**, **12 info**, and **10 critical `VOL014` collisions**.
 
 ---
 
