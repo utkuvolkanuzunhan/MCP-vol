@@ -1419,7 +1419,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 let test_path = tests_dir.join("mcp_vol_gate.rs");
                 if force || !test_path.exists() {
                     let stub = r#"//! Deterministic MCP tool-selection CI gate powered by `mcp-vol`.
-//! Add `mcp-vol = { version = "0.1", features = ["rmcp"] }` under `[dev-dependencies]`.
+//! Add `mcp-vol = { version = "0.2", features = ["rmcp"] }` under `[dev-dependencies]`.
 use mcp_vol::prelude::*;
 
 #[test]

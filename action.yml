@@ -37,6 +37,10 @@ inputs:
     description: "Optional file path where a SARIF 2.1.0 report will also be written."
     required: false
     default: ""
+  allow-empty:
+    description: "Pass `--allow-empty` to `check` / `scan` so an intentionally empty catalog does not exit 2 (`true` or `false`)."
+    required: false
+    default: "false"
   version:
     description: "mcp-vol-cli crate version to install (empty installs latest)."
     required: false
@@ -89,7 +93,7 @@ runs:
 
           # Pin order: explicit `version` input, then the action's own `@vX.Y.Z` ref,
           # then the latest release.
-          VERSION="$MCP_VOL_VERSION"
+          VERSION="${MCP_VOL_VERSION#v}"
           if [ -z "$VERSION" ] && [[ "$MCP_VOL_ACTION_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
             VERSION="${MCP_VOL_ACTION_REF#v}"
           fi
@@ -167,9 +171,9 @@ runs:
               export PATH="$HOME/.cargo/bin:$PATH"
             fi
             if [ -n "$VERSION" ]; then
-              cargo install mcp-vol-cli --locked --version "$VERSION"
+              cargo install mcp-vol-cli --locked --features https --version "$VERSION"
             else
-              cargo install mcp-vol-cli --locked
+              cargo install mcp-vol-cli --locked --features https
             fi
           fi
         fi
@@ -191,7 +195,23 @@ runs:
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_TIMEOUT_SECS: ${{ inputs.timeout-secs }}
         INPUT_SARIF_OUTPUT: ${{ inputs.sarif-output }}
+        INPUT_ALLOW_EMPTY: ${{ inputs.allow-empty }}
       run: |
+        SRC_COUNT=0
+        for _src in "$INPUT_SCAN" "$INPUT_FILE" "$INPUT_STDIO" "$INPUT_HTTP"; do
+          if [ -n "$_src" ]; then
+            SRC_COUNT=$((SRC_COUNT + 1))
+          fi
+        done
+        if [ "$SRC_COUNT" -eq 0 ]; then
+          echo "::error::Provide one of \`scan\`, \`file\`, \`stdio\`, or \`http\` input to mcp-vol action."
+          exit 2
+        fi
+        if [ "$SRC_COUNT" -gt 1 ]; then
+          echo "::error::Provide only one of \`scan\`, \`file\`, \`stdio\`, or \`http\` input to mcp-vol action."
+          exit 2
+        fi
+
         if [ -n "$INPUT_SCAN" ]; then
           SRC_ARGS=(scan "$INPUT_SCAN")
         else
@@ -200,12 +220,12 @@ runs:
             SRC_ARGS+=(--stdio "$INPUT_STDIO")
           elif [ -n "$INPUT_HTTP" ]; then
             SRC_ARGS+=(--http "$INPUT_HTTP")
-          elif [ -n "$INPUT_FILE" ]; then
-            SRC_ARGS+=("$INPUT_FILE")
           else
-            echo "::error::Provide one of \`scan\`, \`file\`, \`stdio\`, or \`http\` input to mcp-vol action."
-            exit 2
+            SRC_ARGS+=("$INPUT_FILE")
           fi
+        fi
+        if [ "$INPUT_ALLOW_EMPTY" = "true" ]; then
+          SRC_ARGS+=(--allow-empty)
         fi
 
         if [ -n "$INPUT_SARIF_OUTPUT" ]; then
@@ -250,7 +270,7 @@ runs:
             for page in 1 2 3 4 5 6 7 8 9 10; do
               ids="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                 "$api/issues/$MCP_VOL_PR_NUMBER/comments?per_page=100&page=$page")" || return 1
-              comment_id="$(printf '%s' "$ids" | jq -r --arg m "$marker" '[.[] | select(.body | startswith($m))][0].id // empty')"
+              comment_id="$(printf '%s' "$ids" | jq -r --arg m "$marker" '[.[] | select(.user.type == "Bot" and ((.body // "") | startswith($m)))][0].id // empty')"
               if [ -n "$comment_id" ] || [ "$(printf '%s' "$ids" | jq 'length')" -lt 100 ]; then
                 break
               fi

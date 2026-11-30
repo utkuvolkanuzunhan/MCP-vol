@@ -177,7 +177,9 @@ Downloads the prebuilt release binary in ~1 second (works natively in TypeScript
     sarif-output: mcp-vol.sarif
 ```
 
-**Optional pull request comment:** off by default. With `comment: true` the action posts the report as one comment per pull request and edits that same comment on later pushes, so it never adds a new comment per run. A small `Checked by mcp-vol` line sits under it; `footer: false` removes it. The job needs `permissions: pull-requests: write`. On forks (read-only token) and non-PR events the comment is skipped with a notice, and the comment never changes the step result.
+Pass `allow-empty: true` if an intentionally empty catalog or scan result should pass instead of exiting 2.
+
+**Optional pull request comment:** off by default. With `comment: true` the action posts the report as one comment per pull request and edits that same comment on later pushes, so it never adds a new comment per run (only bot comments carrying the marker are updated, so a human comment is never overwritten; a comment posted with a personal token is not found again, so each push adds a new one). A small `Checked by mcp-vol` line sits under it; `footer: false` removes it. The job needs `permissions: pull-requests: write`. On forks (read-only token) and non-PR events the comment is skipped with a notice, and the comment never changes the step result.
 
 ```yaml
 permissions:
@@ -213,7 +215,7 @@ MCP_TOKEN=... mcp-vol check --http https://mcp.example.com/mcp --bearer-token-en
 
 ```toml
 [dev-dependencies]
-mcp-vol = { version = "0.1", features = ["rmcp"] }
+mcp-vol = { version = "0.2", features = ["rmcp"] }
 ```
 
 ```rust

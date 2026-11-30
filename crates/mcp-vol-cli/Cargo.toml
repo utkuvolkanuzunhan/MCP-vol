@@ -34,9 +34,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = { version = "1", optional = true }
 
 [package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/mcp-vol-v{ version }-{ target }.{ archive-format }"
+pkg-url = "{ repo }/releases/download/v{ version }/mcp-vol-v{ version }-{ target }.tar.gz"
 bin-dir = "{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
 
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/mcp-vol-v{ version }-{ target }.zip"
 pkg-fmt = "zip"
