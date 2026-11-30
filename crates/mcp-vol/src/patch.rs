@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 
 use crate::auditor::{AuditConfig, Auditor};
 use crate::error::Result;
-use crate::model::{AuditReport, Catalog, ToolHints, SCHEMA_VERSION};
+use crate::model::{AuditReport, Catalog, Severity, ToolHints, ToolSpec, SCHEMA_VERSION};
 use crate::text::{infer_polarity, leading_name_verb, tokenize_raw, ActionPolarity};
 
 /// Confidence tier of an automatically generated RFC 6902 patch suggestion.
@@ -114,33 +114,42 @@ pub fn suggest_patches(catalog: &Catalog, report: &AuditReport) -> PatchSet {
 
         match finding.code.as_str() {
             "VOL006" => {
+                let ann = tool.annotations.as_ref();
                 let mut ops = Vec::new();
-                if finding.json_pointer.ends_with("/readOnlyHint") {
+                let mut set = |field: &str, value: bool| {
                     ops.push(JsonPatchOp {
                         op: "add".into(),
-                        path: format!("/tools/{ptr_tool}/annotations/readOnlyHint"),
-                        value: Some(json!(false)),
+                        path: format!("/tools/{ptr_tool}/annotations/{field}"),
+                        value: Some(json!(value)),
                     });
+                };
+                if finding.json_pointer.ends_with("/readOnlyHint") {
+                    // Case 1: readOnlyHint is true, but the name or prose states mutation.
+                    set("readOnlyHint", false);
                     if leading_name_verb(&tool.name, DESTRUCTIVE_VERBS).is_some() {
-                        ops.push(JsonPatchOp {
-                            op: "add".into(),
-                            path: format!("/tools/{ptr_tool}/annotations/destructiveHint"),
-                            value: Some(json!(true)),
-                        });
+                        set("destructiveHint", true);
                     }
                 } else if finding.json_pointer.ends_with("/destructiveHint") {
-                    let read_only = infer_polarity(&tool.name, None) == ActionPolarity::Read;
-                    ops.push(JsonPatchOp {
-                        op: "add".into(),
-                        path: format!("/tools/{ptr_tool}/annotations/destructiveHint"),
-                        value: Some(json!(!read_only)),
-                    });
-                    if read_only {
-                        ops.push(JsonPatchOp {
-                            op: "add".into(),
-                            path: format!("/tools/{ptr_tool}/annotations/readOnlyHint"),
-                            value: Some(json!(true)),
-                        });
+                    // The rule raises two different contradictions on this pointer; the
+                    // evidence says which hint value was wrong.
+                    match finding
+                        .evidence
+                        .get("destructive_hint")
+                        .and_then(Value::as_bool)
+                    {
+                        // Case 2: destructiveHint is false, but the tool deletes/overwrites.
+                        Some(false) => {
+                            set("destructiveHint", true);
+                            if ann.and_then(|a| a.read_only_hint) == Some(true) {
+                                set("readOnlyHint", false);
+                            }
+                        }
+                        // Case 3: destructiveHint is true on a tool that says it is read-only.
+                        Some(true) => {
+                            set("destructiveHint", false);
+                            set("readOnlyHint", true);
+                        }
+                        None => {}
                     }
                 }
                 if !ops.is_empty() {
@@ -210,8 +219,7 @@ pub fn suggest_patches(catalog: &Catalog, report: &AuditReport) -> PatchSet {
                 });
             }
             "VOL017" if finding.tool != "<catalog>" => {
-                let sanitized = tokenize_raw(&tool.name).join("_");
-                if !sanitized.is_empty() && sanitized != tool.name {
+                if let Some(sanitized) = sep986_name(&tool.name).filter(|n| *n != tool.name) {
                     patches.push(SuggestedPatch {
                         code: "VOL017".into(),
                         tool: tool.name.clone(),
@@ -232,7 +240,7 @@ pub fn suggest_patches(catalog: &Catalog, report: &AuditReport) -> PatchSet {
                     code: "VOL018".into(),
                     tool: tool.name.clone(),
                     confidence: PatchConfidence::Medium,
-                    rationale: "Add an optional `limit` parameter with a sensible cap to prevent unbounded context-window output.".into(),
+                    rationale: "Add an optional `limit` parameter (default 50, max 100) to cap context-window output. Only apply it once the server handler enforces the limit: a schema-only `limit` the server ignores makes agents believe results are capped when they are not.".into(),
                     operations: {
                         let limit = json!({
                             "type": "integer",
@@ -284,23 +292,34 @@ pub fn suggest_patches(catalog: &Catalog, report: &AuditReport) -> PatchSet {
                 }
             }
             "VOL021" => {
-                // Filter top-level `required` to retain only properties actually declared in `properties`.
-                if let Some(req_arr) = tool.input_schema.get("required").and_then(Value::as_array) {
-                    let props = tool.schema_properties();
+                // Only the root-level dangling `required` names the finding reports; a finding
+                // raised for an empty `enum` or inverted bounds gets no patch. The rule does not
+                // report dangling names on objects with `allOf`/`oneOf`/`anyOf`, so names
+                // declared in a combinator branch are never touched.
+                let dangling: BTreeSet<&str> = finding
+                    .evidence
+                    .get("dangling_required")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|d| d.get("pointer").and_then(Value::as_str) == Some(""))
+                    .filter_map(|d| d.get("property").and_then(Value::as_str))
+                    .collect();
+                let req_arr = tool.input_schema.get("required").and_then(Value::as_array);
+                if let (false, Some(req_arr)) = (dangling.is_empty(), req_arr) {
                     let cleaned: Vec<Value> = req_arr
                         .iter()
-                        .filter(|v| {
-                            v.as_str()
-                                .is_some_and(|name| props.is_some_and(|m| m.contains_key(name)))
-                        })
+                        .filter(|v| v.as_str().is_none_or(|name| !dangling.contains(name)))
                         .cloned()
                         .collect();
                     if cleaned.len() < req_arr.len() {
                         patches.push(SuggestedPatch {
                             code: "VOL021".into(),
                             tool: tool.name.clone(),
-                            confidence: PatchConfidence::High,
-                            rationale: "Remove undeclared property names from root `inputSchema.required` so the schema is satisfiable.".into(),
+                            // The server may really need the undeclared field (the right fix
+                            // can be declaring it), so this is a guess to verify.
+                            confidence: PatchConfidence::Medium,
+                            rationale: "Remove undeclared property names from root `inputSchema.required` so the schema is satisfiable (or declare them in `properties` if the server needs them).".into(),
                             operations: vec![JsonPatchOp {
                                 op: "replace".into(),
                                 path: format!("/tools/{ptr_tool}/inputSchema/required"),
@@ -314,6 +333,9 @@ pub fn suggest_patches(catalog: &Catalog, report: &AuditReport) -> PatchSet {
         }
     }
 
+    // A high-confidence patch is a promise: it must not trade one finding for another.
+    patches.retain(|p| p.confidence != PatchConfidence::High || high_patch_is_safe(catalog, p));
+
     patches.sort_by(|a, b| {
         b.confidence
             .cmp(&a.confidence)
@@ -322,7 +344,15 @@ pub fn suggest_patches(catalog: &Catalog, report: &AuditReport) -> PatchSet {
     });
 
     let patch_count = patches.len();
-    let manual_prose_findings = report.findings.len().saturating_sub(patch_count);
+    let patched: BTreeSet<(&str, &str)> = patches
+        .iter()
+        .map(|p| (p.code.as_str(), p.tool.as_str()))
+        .collect();
+    let manual_prose_findings = report
+        .findings
+        .iter()
+        .filter(|f| !patched.contains(&(f.code.as_str(), f.tool.as_str())))
+        .count();
 
     PatchSet {
         schema_version: SCHEMA_VERSION.into(),
@@ -409,87 +439,7 @@ pub fn apply_patches(
             continue;
         };
 
-        let mut applied_any = false;
-        for op in &patch.operations {
-            // Every path is `/tools/<index>/<field...>`; dispatch on the field part.
-            let field = op
-                .path
-                .strip_prefix("/tools/")
-                .and_then(|rest| rest.split_once('/'))
-                .map_or("", |(_, field)| field);
-            let value = op.value.as_ref();
-            let tool = &mut tools[tool_idx];
-            match (op.op.as_str(), field) {
-                ("add" | "replace", "annotations") => {
-                    if let Some(hints) =
-                        value.and_then(|v| serde_json::from_value::<ToolHints>(v.clone()).ok())
-                    {
-                        tool.annotations = Some(hints);
-                        applied_any = true;
-                    }
-                }
-                ("add" | "replace", hint) if hint.starts_with("annotations/") => {
-                    if let Some(val) = value.and_then(Value::as_bool) {
-                        let hints = tool.annotations.get_or_insert_with(ToolHints::default);
-                        let slot = match &hint["annotations/".len()..] {
-                            "readOnlyHint" => Some(&mut hints.read_only_hint),
-                            "destructiveHint" => Some(&mut hints.destructive_hint),
-                            "idempotentHint" => Some(&mut hints.idempotent_hint),
-                            "openWorldHint" => Some(&mut hints.open_world_hint),
-                            _ => None,
-                        };
-                        if let Some(slot) = slot {
-                            *slot = Some(val);
-                            applied_any = true;
-                        }
-                    }
-                }
-                ("remove", "outputSchema") => {
-                    tool.output_schema = None;
-                    applied_any = true;
-                }
-                ("add" | "replace", "inputSchema/type" | "inputSchema/required") => {
-                    if let Some(val) = value {
-                        let key = &field["inputSchema/".len()..];
-                        tool.input_schema.insert(key.to_string(), val.clone());
-                        applied_any = true;
-                    }
-                }
-                ("add", "inputSchema/properties") => {
-                    if let Some(val) = value {
-                        tool.input_schema
-                            .insert("properties".to_string(), val.clone());
-                        applied_any = true;
-                    }
-                }
-                ("add", prop) if prop.starts_with("inputSchema/properties/") => {
-                    if let Some(val) = value {
-                        let prop_name = unescape_pointer(&prop["inputSchema/properties/".len()..]);
-                        let props_entry = tool
-                            .input_schema
-                            .entry("properties".to_string())
-                            .or_insert_with(|| Value::Object(Map::new()));
-                        if let Some(props_map) = props_entry.as_object_mut() {
-                            props_map.insert(prop_name, val.clone());
-                            applied_any = true;
-                        }
-                    }
-                }
-                ("replace", "name") => {
-                    if let Some(new_name) = value.and_then(Value::as_str) {
-                        let collision = tools
-                            .iter()
-                            .enumerate()
-                            .any(|(i, t)| i != tool_idx && t.name == new_name);
-                        if !collision {
-                            tools[tool_idx].name = new_name.to_string();
-                            applied_any = true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        let applied_any = apply_ops(&mut tools, tool_idx, &patch.operations);
 
         if applied_any {
             applied_patch_count += 1;
@@ -518,6 +468,198 @@ pub fn apply_patches(
     };
 
     (fixed_catalog, report)
+}
+
+/// Applies one patch's operations to `tools[tool_idx]` and reports whether any took effect.
+/// Every path is `/tools/<index>/<field...>`; only the field part is read.
+fn apply_ops(tools: &mut [ToolSpec], tool_idx: usize, operations: &[JsonPatchOp]) -> bool {
+    let mut applied_any = false;
+    for op in operations {
+        // Every path is `/tools/<index>/<field...>`; dispatch on the field part.
+        let field = op
+            .path
+            .strip_prefix("/tools/")
+            .and_then(|rest| rest.split_once('/'))
+            .map_or("", |(_, field)| field);
+        let value = op.value.as_ref();
+        let tool = &mut tools[tool_idx];
+        match (op.op.as_str(), field) {
+            ("add" | "replace", "annotations") => {
+                if let Some(hints) =
+                    value.and_then(|v| serde_json::from_value::<ToolHints>(v.clone()).ok())
+                {
+                    tool.annotations = Some(hints);
+                    applied_any = true;
+                }
+            }
+            ("add" | "replace", hint) if hint.starts_with("annotations/") => {
+                if let Some(val) = value.and_then(Value::as_bool) {
+                    let hints = tool.annotations.get_or_insert_with(ToolHints::default);
+                    let slot = match &hint["annotations/".len()..] {
+                        "readOnlyHint" => Some(&mut hints.read_only_hint),
+                        "destructiveHint" => Some(&mut hints.destructive_hint),
+                        "idempotentHint" => Some(&mut hints.idempotent_hint),
+                        "openWorldHint" => Some(&mut hints.open_world_hint),
+                        _ => None,
+                    };
+                    if let Some(slot) = slot {
+                        *slot = Some(val);
+                        applied_any = true;
+                    }
+                }
+            }
+            ("remove", "outputSchema") => {
+                tool.output_schema = None;
+                applied_any = true;
+            }
+            ("add" | "replace", "inputSchema/type" | "inputSchema/required") => {
+                if let Some(val) = value {
+                    let key = &field["inputSchema/".len()..];
+                    tool.input_schema.insert(key.to_string(), val.clone());
+                    applied_any = true;
+                }
+            }
+            ("add", "inputSchema/properties") => {
+                if let Some(val) = value {
+                    tool.input_schema
+                        .insert("properties".to_string(), val.clone());
+                    applied_any = true;
+                }
+            }
+            ("add", prop) if prop.starts_with("inputSchema/properties/") => {
+                if let Some(val) = value {
+                    let prop_name = unescape_pointer(&prop["inputSchema/properties/".len()..]);
+                    let props_entry = tool
+                        .input_schema
+                        .entry("properties".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(props_map) = props_entry.as_object_mut() {
+                        props_map.insert(prop_name, val.clone());
+                        applied_any = true;
+                    }
+                }
+            }
+            ("replace", "name") => {
+                if let Some(new_name) = value.and_then(Value::as_str) {
+                    let collision = tools
+                        .iter()
+                        .enumerate()
+                        .any(|(i, t)| i != tool_idx && t.name == new_name);
+                    if !collision {
+                        tools[tool_idx].name = new_name.to_string();
+                        applied_any = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    applied_any
+}
+
+/// Applies a high-confidence patch to a lone copy of its tool and checks that it does not
+/// trade one defect for another: no new error-severity finding and no new finding of the
+/// patch's own rule may appear. (A warning that only becomes applicable once the hints are
+/// truthful, such as `VOL008` asking a now-destructive tool to disclose its side effects, is
+/// the honest consequence of the fix, not a regression.)
+fn high_patch_is_safe(catalog: &Catalog, patch: &SuggestedPatch) -> bool {
+    let Some(tool) = patch_tool_index(patch).and_then(|idx| catalog.tools().get(idx)) else {
+        return false;
+    };
+    let auditor = Auditor::default();
+    let keys = |t: &ToolSpec| -> BTreeSet<(String, String)> {
+        auditor
+            .audit(&Catalog::new([t.clone()]))
+            .findings
+            .into_iter()
+            .filter(|f| f.severity == Severity::Error || f.code == patch.code)
+            .map(|f| (f.code, f.json_pointer))
+            .collect()
+    };
+    let mut lone = vec![tool.clone()];
+    if !apply_ops(&mut lone, 0, &patch.operations) {
+        return false;
+    }
+    keys(&lone[0]).is_subset(&keys(tool))
+}
+
+fn patch_tool_index(patch: &SuggestedPatch) -> Option<usize> {
+    patch
+        .operations
+        .first()
+        .and_then(|op| op.path.strip_prefix("/tools/"))
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|idx| idx.parse::<usize>().ok())
+}
+
+/// SEP-986 tool identifiers are 1-128 ASCII characters from `[A-Za-z0-9._-]`.
+const SEP986_MAX_LEN: usize = 128;
+
+/// Builds a SEP-986-valid snake_case identifier from `name`: Latin letters with diacritics are
+/// folded to ASCII (`araç` -> `arac`), any other character separates words, and the result is
+/// cut at a word boundary to 128 characters. `None` when nothing ASCII is left to keep.
+fn sep986_name(name: &str) -> Option<String> {
+    let mut folded = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_ascii() {
+            folded.push(c);
+        } else {
+            folded.push_str(fold_to_ascii(c));
+        }
+    }
+    let mut out = String::new();
+    for token in tokenize_raw(&folded) {
+        let extra = usize::from(!out.is_empty()) + token.len();
+        if out.len() + extra > SEP986_MAX_LEN {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('_');
+        }
+        out.push_str(&token);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Folds common Latin letters with diacritics to their ASCII base letter; every other non-ASCII
+/// character becomes a space (a word separator). Callers pass only non-ASCII characters.
+fn fold_to_ascii(c: char) -> &'static str {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' => "A",
+        'ç' | 'ć' | 'č' => "c",
+        'Ç' | 'Ć' | 'Č' => "C",
+        'ď' | 'đ' => "d",
+        'Ď' | 'Đ' => "D",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ę' | 'ě' => "e",
+        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ę' | 'Ě' => "E",
+        'ğ' => "g",
+        'Ğ' => "G",
+        'ì' | 'í' | 'î' | 'ï' | 'ī' | 'ı' => "i",
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ī' | 'İ' => "I",
+        'ł' => "l",
+        'Ł' => "L",
+        'ñ' | 'ń' | 'ň' => "n",
+        'Ñ' | 'Ń' | 'Ň' => "N",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => "o",
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ő' => "O",
+        'ř' => "r",
+        'Ř' => "R",
+        'ś' | 'š' | 'ş' => "s",
+        'Ś' | 'Š' | 'Ş' => "S",
+        'ť' | 'ţ' => "t",
+        'Ť' | 'Ţ' => "T",
+        'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' => "u",
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ū' | 'Ů' | 'Ű' => "U",
+        'ý' | 'ÿ' => "y",
+        'Ý' | 'Ÿ' => "Y",
+        'ź' | 'ż' | 'ž' => "z",
+        'Ź' | 'Ż' | 'Ž' => "Z",
+        'ß' => "ss",
+        'æ' => "ae",
+        'Æ' => "AE",
+        _ => " ",
+    }
 }
 
 fn round2_f64(v: f32) -> f64 {

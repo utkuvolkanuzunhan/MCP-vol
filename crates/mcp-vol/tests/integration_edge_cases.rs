@@ -554,8 +554,18 @@ fn apply_patches_fixes_vol020_vol021_and_is_idempotent() {
     }"#;
 
     let catalog = Catalog::from_mcp_json(raw).unwrap();
-    let (once_cat, once_rep) =
+    // Dropping an undeclared `required` name is a guess (the server may need it), so the
+    // default high-confidence pass only fixes the root type.
+    let (high_cat, high_rep) =
         apply_patches(&catalog, &AuditConfig::default(), PatchConfidence::High);
+    assert_eq!(high_rep.applied_codes, vec!["VOL020".to_string()]);
+    assert_eq!(
+        high_cat.get("broken_schema").unwrap().input_schema["required"],
+        json!(["account_id", "nonexistent_prop"])
+    );
+
+    let (once_cat, once_rep) =
+        apply_patches(&catalog, &AuditConfig::default(), PatchConfidence::Medium);
     assert_eq!(once_rep.applied_patch_count, 2);
     assert_eq!(once_rep.errors_after, 0);
     let fixed_tool = once_cat.get("broken_schema").unwrap();
