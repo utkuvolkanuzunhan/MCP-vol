@@ -62,3 +62,44 @@ jobs:
         run: |
           cargo build --bin mcp-vol
           ./target/debug/mcp-vol check --stdio "./target/debug/mcp-vol mcp" --fail-on info --format text
+
+  # The README promises these minimums; check them so a dependency bump cannot break them silently.
+  msrv:
+    name: Minimum Rust (library 1.82, CLI 1.85, rmcp 1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.82"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+      - name: Library on 1.82
+        run: cargo +1.82 check -p mcp-vol --all-targets
+      - name: CLI on 1.85
+        run: cargo +1.85 check -p mcp-vol-cli --all-targets
+      - name: rmcp feature on 1.88
+        run: cargo +1.88 check -p mcp-vol --features rmcp --all-targets
+
+  # Release binaries ship for Windows and macOS too, so run the tests and the stdio self-audit there.
+  cross-platform:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test workspace (all features)
+        run: cargo test --workspace --all-features
+      - name: Self-audit mcp-vol MCP server over live stdio
+        shell: bash
+        run: |
+          cargo build --bin mcp-vol
+          ./target/debug/mcp-vol check --stdio "./target/debug/mcp-vol mcp" --fail-on info --format text

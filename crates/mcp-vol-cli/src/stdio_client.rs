@@ -260,14 +260,19 @@ fn read_response_for_id(
     ))
 }
 
-/// POSIX-style command line splitter (no expansion, no globbing).
+/// Splits a `--stdio` command line into program and arguments (no expansion, no globbing).
 ///
-/// - Outside quotes, `\` escapes the next character and whitespace separates words.
-/// - Inside `'...'` every character is literal.
-/// - Inside `"..."` a backslash only escapes `"`, `\`, `$`, and `` ` ``, as in `sh`, so
-///   `"C:\Users\me\server.js"` keeps its backslashes.
+/// - Whitespace separates words; inside `'...'` every character is literal.
 /// - Quoted empty strings (`''`, `""`) are kept as empty arguments.
+/// - On Unix, backslashes follow `sh`: outside quotes `\` escapes the next character, inside
+///   `"..."` it only escapes `"`, `\`, `$`, and `` ` ``.
+/// - On Windows, where `\` is the path separator, a backslash only escapes a quote character,
+///   so `C:\Users\me\server.exe` and `\\host\share` work unquoted.
 pub fn split_command_line(input: &str) -> Result<Vec<String>, String> {
+    split_command_line_with(input, !cfg!(windows))
+}
+
+fn split_command_line_with(input: &str, posix_backslash: bool) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     // True once the current word has started, even if it is still empty (`''`).
@@ -292,7 +297,9 @@ pub fn split_command_line(input: &str) -> Result<Vec<String>, String> {
                     match chars.next() {
                         Some('"') => break,
                         Some('\\') => match chars.peek() {
-                            Some(&next @ ('"' | '\\' | '$' | '`')) => {
+                            Some(&next @ ('"' | '\\' | '$' | '`'))
+                                if posix_backslash || next == '"' =>
+                            {
                                 current.push(next);
                                 chars.next();
                             }
@@ -305,9 +312,12 @@ pub fn split_command_line(input: &str) -> Result<Vec<String>, String> {
             }
             '\\' => {
                 in_word = true;
-                match chars.next() {
-                    Some(next) => current.push(next),
-                    None => current.push('\\'),
+                match chars.peek() {
+                    Some(&next) if posix_backslash || matches!(next, '"' | '\'') => {
+                        current.push(next);
+                        chars.next();
+                    }
+                    _ => current.push('\\'),
                 }
             }
             c if c.is_whitespace() => {
@@ -351,7 +361,7 @@ mod tests {
 
     #[test]
     fn splitter_follows_posix_quoting() {
-        let split = |s: &str| split_command_line(s).unwrap();
+        let split = |s: &str| split_command_line_with(s, true).unwrap();
         // Backslashes are literal inside double quotes unless they escape `"`, `\`, `$`, `` ` ``.
         assert_eq!(
             split(r#"node "C:\Users\me\server.js" --name "say \"hi\"""#),
@@ -363,8 +373,24 @@ mod tests {
             ["srv", "", "--x=", "abc"]
         );
         assert_eq!(split(r"a\ b 'it'\''s'"), ["a b", "it's"]);
-        assert!(split_command_line("srv 'open").is_err());
+        assert!(split_command_line_with("srv 'open", true).is_err());
         assert!(split("   ").is_empty());
+    }
+
+    #[test]
+    fn windows_splitting_keeps_backslashes_in_paths() {
+        let split = |s: &str| split_command_line_with(s, false).unwrap();
+        assert_eq!(
+            split(r#"C:\a\target\mcp-vol.exe mcp \\host\share\x "D:\My Files\s.js" --q=\"hi\""#),
+            [
+                r"C:\a\target\mcp-vol.exe",
+                "mcp",
+                r"\\host\share\x",
+                r"D:\My Files\s.js",
+                r#"--q="hi""#
+            ]
+        );
+        assert_eq!(split(r"'it'\''s'"), ["it's"]);
     }
 
     #[test]
@@ -384,9 +410,11 @@ mod tests {
         let cfg = json!({ "mcpServers": { "s": { "command": "node", "args": args } } });
         let launches = mcp_vol::parse_mcp_client_config(&cfg.to_string()).unwrap();
         let cmd = launches[0].stdio_command.as_deref().unwrap();
-        let parts = split_command_line(cmd).unwrap();
-        assert_eq!(parts[0], "node");
-        assert_eq!(&parts[1..], &args[..]);
+        for posix in [true, false] {
+            let parts = split_command_line_with(cmd, posix).unwrap();
+            assert_eq!(parts[0], "node");
+            assert_eq!(&parts[1..], &args[..]);
+        }
     }
 
     #[test]

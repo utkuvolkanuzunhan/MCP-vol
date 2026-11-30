@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`--stdio` on Windows:** backslashes are path separators there, so they are kept unquoted (`C:\tools\server.exe`, `\\host\share`) and only escape a quote character. Unix keeps `sh` rules.
+
+### Changed
+- CI now checks the documented minimum Rust versions (library 1.82, CLI 1.85, `rmcp` feature 1.88) and runs the test suite and stdio self-audit on Windows and macOS, matching the platforms release binaries ship for.
+
 ## [0.2.0] - 2026-11-30
 
 ### Upgrading from 0.1
