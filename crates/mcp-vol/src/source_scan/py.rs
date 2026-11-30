@@ -9,7 +9,7 @@
 //! (`READ_ONLY`, `writes(...)`), and `Literal[...]` / enum parameter types. Anything else
 //! goes to [`ToolSpec::unresolved`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
@@ -26,6 +26,10 @@ struct Symbols {
     functions: BTreeMap<String, Option<String>>,
     /// `Enum` subclass name -> member value expressions, in order.
     enums: BTreeMap<String, Vec<String>>,
+    /// Local classes inheriting from an MCP server constructor.
+    mcp_classes: BTreeSet<String>,
+    /// Local classes inheriting from a known non-MCP constructor.
+    non_mcp_classes: BTreeSet<String>,
 }
 
 fn insert(map: &mut BTreeMap<String, Option<String>>, key: String, value: String) {
@@ -41,12 +45,12 @@ fn insert(map: &mut BTreeMap<String, Option<String>>, key: String, value: String
 /// Extracts every `@<x>.tool(...)` decorated function in `src`.
 pub(crate) fn scan(file_path: &str, src: &str) -> Vec<ToolSpec> {
     let masked = mask_comments(src);
-    let syms = collect_symbols(&masked);
+    let in_string = string_bytes(&masked);
+    let syms = collect_symbols(&masked, &in_string);
     let ev = Eval { syms: &syms };
     let bytes = masked.as_bytes();
     let mut tools = Vec::new();
-    let in_string = string_bytes(&masked);
-    let modules = imported_modules(&masked);
+    let modules = imported_modules(&masked, &in_string);
 
     let mut line_start = 0usize;
     while line_start < masked.len() {
@@ -117,7 +121,7 @@ pub(crate) fn scan(file_path: &str, src: &str) -> Vec<ToolSpec> {
             None => fn_name.clone(),
         };
         let description = match kwargs.get("description") {
-            Some(e) => match ev.string(e, 0) {
+            Some(e) => match ev.description_string(e) {
                 Some(d) => Some(d),
                 None => {
                     unresolved.push("/description".into());
@@ -165,6 +169,12 @@ pub(crate) fn scan(file_path: &str, src: &str) -> Vec<ToolSpec> {
     tools
 }
 
+struct EvalString {
+    text: String,
+    has_literal_prose: bool,
+    has_unresolved: bool,
+}
+
 struct Eval<'a> {
     syms: &'a Symbols,
 }
@@ -174,8 +184,24 @@ impl Eval<'_> {
         self.syms.values.get(name).and_then(|v| v.as_deref())
     }
 
-    /// Evaluates a `str` expression; `None` when any part of it is not static.
+    /// Evaluates a `str` expression strictly; `None` when any part of it is not static.
     fn string(&self, expr: &str, depth: usize) -> Option<String> {
+        self.eval_string(expr, depth, false).map(|r| r.text)
+    }
+
+    /// Evaluates a description `str` expression. Unresolvable `{expr}` interpolations in
+    /// f-strings stay visible verbatim when alphanumeric literal prose surrounds them;
+    /// an f-string with unresolvable interpolations and no literal prose returns `None`.
+    fn description_string(&self, expr: &str) -> Option<String> {
+        let res = self.eval_string(expr, 0, true)?;
+        if res.has_unresolved && !res.has_literal_prose {
+            None
+        } else {
+            Some(res.text)
+        }
+    }
+
+    fn eval_string(&self, expr: &str, depth: usize, keep_unresolved: bool) -> Option<EvalString> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -183,6 +209,8 @@ impl Eval<'_> {
         let bytes = e.as_bytes();
         let mut out = String::new();
         let mut any = false;
+        let mut has_literal_prose = false;
+        let mut has_unresolved = false;
         let mut i = 0usize;
         let mut expect_operand = true;
         while i < bytes.len() {
@@ -210,8 +238,12 @@ impl Eval<'_> {
                     unescape(raw_body)
                 };
                 if prefix.contains('f') {
-                    out.push_str(&self.fstring(&body, depth));
+                    let part = self.fstring(&body, depth, keep_unresolved)?;
+                    out.push_str(&part.text);
+                    has_literal_prose |= part.has_literal_prose;
+                    has_unresolved |= part.has_unresolved;
                 } else {
+                    has_literal_prose |= body.chars().any(char::is_alphanumeric);
                     out.push_str(&body);
                 }
                 any = true;
@@ -229,16 +261,28 @@ impl Eval<'_> {
             }
             let key = path.strip_suffix(".value").unwrap_or(path);
             let target = self.value(key)?.to_string();
-            out.push_str(&self.string(&target, depth + 1)?);
+            let part = self.eval_string(&target, depth + 1, keep_unresolved)?;
+            out.push_str(&part.text);
+            has_literal_prose |= part.has_literal_prose;
+            has_unresolved |= part.has_unresolved;
             any = true;
             expect_operand = false;
             i = end;
         }
-        any.then_some(out)
+        any.then_some(EvalString {
+            text: out,
+            has_literal_prose,
+            has_unresolved,
+        })
     }
 
-    fn fstring(&self, body: &str, depth: usize) -> String {
+    /// Evaluates an f-string body. When `keep_unresolved` is `false`, any unresolvable
+    /// `{expr}` returns `None`; when `true`, unresolvable `{expr}` spans are kept verbatim
+    /// and flagged on the returned `EvalString`.
+    fn fstring(&self, body: &str, depth: usize, keep_unresolved: bool) -> Option<EvalString> {
         let mut out = String::new();
+        let mut has_literal_prose = false;
+        let mut has_unresolved = false;
         let mut chars = body.char_indices().peekable();
         while let Some((idx, c)) = chars.next() {
             match c {
@@ -251,20 +295,70 @@ impl Eval<'_> {
                     out.push('}');
                 }
                 '{' => {
-                    let rest = &body[idx + 1..];
-                    let end = rest.find('}').unwrap_or(rest.len());
-                    let inner = rest[..end].split(['!', ':']).next().unwrap_or("").trim();
-                    if let Some(s) = self.string(inner, depth + 1) {
-                        out.push_str(&s);
+                    let close = find_balanced(body, idx)?;
+                    let raw_inner = &body[idx + 1..close];
+                    let has_spec = top_level_find(raw_inner, b':').is_some()
+                        || top_level_find(raw_inner, b'!').is_some();
+                    let resolved = if has_spec {
+                        None
+                    } else {
+                        self.interpolated(raw_inner.trim(), depth + 1)
+                    };
+                    match resolved {
+                        Some(val) => out.push_str(&val),
+                        None if keep_unresolved => {
+                            out.push_str(&body[idx..=close]);
+                            has_unresolved = true;
+                        }
+                        None => return None,
                     }
-                    for _ in 0..rest[..end.min(rest.len())].chars().count() + 1 {
+                    while chars.peek().is_some_and(|p| p.0 <= close) {
                         chars.next();
                     }
                 }
-                _ => out.push(c),
+                _ => {
+                    if c.is_alphanumeric() {
+                        has_literal_prose = true;
+                    }
+                    out.push(c);
+                }
             }
         }
-        out
+        Some(EvalString {
+            text: out,
+            has_literal_prose,
+            has_unresolved,
+        })
+    }
+
+    /// Evaluates an `{expr}` inside an f-string: static strings, numbers, and booleans.
+    fn interpolated(&self, expr: &str, depth: usize) -> Option<String> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        if let Some(s) = self.string(expr, depth) {
+            return Some(s);
+        }
+        let mut e = strip_parens(expr.trim()).to_string();
+        for step in depth..=MAX_DEPTH {
+            if e == "True" || e == "False" {
+                return Some(e);
+            }
+            if let Some(n) = py_number_text(&e) {
+                return Some(n);
+            }
+            let (end, path) = dotted_name(&e, 0);
+            if path.is_empty() || end != e.len() {
+                return None;
+            }
+            let key = path.strip_suffix(".value").unwrap_or(path);
+            let next = self.value(key)?.to_string();
+            if let Some(s) = self.string(&next, step + 1) {
+                return Some(s);
+            }
+            e = strip_parens(next.trim()).to_string();
+        }
+        None
     }
 
     /// `Some(Some(h))`: hints found; `Some(None)`: explicitly none; `None`: unknown.
@@ -329,7 +423,10 @@ impl Eval<'_> {
                 Some(idx) => (decl[..idx].trim(), decl[idx + 1..].trim()),
                 None => (decl.trim(), ""),
             };
-            if matches!(name, "self" | "cls" | "ctx" | "context") || ty.contains("Context") {
+            if matches!(name, "self" | "cls")
+                || (matches!(name, "ctx" | "context") && ty.is_empty())
+                || is_context_type(ty)
+            {
                 continue;
             }
             let ptr = format!("/properties/{}", name.replace('~', "~0").replace('/', "~1"));
@@ -340,7 +437,7 @@ impl Eval<'_> {
             let field_desc = keyword_in(ty, "description")
                 .or_else(|| default.and_then(|d| keyword_in(d, "description")));
             if let Some(d) = field_desc {
-                match self.string(d, 0) {
+                match self.description_string(d) {
                     Some(text) => {
                         schema.insert("description".into(), json!(text));
                     }
@@ -352,8 +449,10 @@ impl Eval<'_> {
                 ty.contains("Optional[") || ty.contains("| None") || ty.contains("None |");
             let has_default = match default {
                 None => false,
-                Some(d) if d.starts_with("Field(") => field_has_default(d),
-                Some(_) => true,
+                Some(d) => match field_call_args(d) {
+                    Some(inner) => field_has_default(inner),
+                    None => true,
+                },
             };
             if !(has_default || nullable) {
                 required.push(Value::String(name.to_string()));
@@ -489,13 +588,69 @@ fn literal_value(expr: &str, ev: &Eval<'_>) -> Option<Value> {
     ev.string(e, 0).map(Value::String)
 }
 
+/// Parses a decimal Python int/float literal into its formatted string (`1_000` -> `"1000"`).
+fn py_number_text(expr: &str) -> Option<String> {
+    let s = expr.trim();
+    let first = *s.as_bytes().first()?;
+    let (sign, rest) = match first {
+        b'-' => ("-", &s[1..]),
+        b'+' => ("", &s[1..]),
+        _ => ("", s),
+    };
+    let is_num_byte = |b: u8| b.is_ascii_digit() || b == b'.' || b == b'_';
+    if rest.is_empty()
+        || !rest.as_bytes()[0].is_ascii_digit()
+        || !rest.bytes().all(is_num_byte)
+        || rest.ends_with('_')
+        || rest.ends_with('.')
+        || rest.contains("__")
+        || rest.contains("._")
+        || rest.contains("_.")
+    {
+        return None;
+    }
+    let clean: String = rest.chars().filter(|&c| c != '_').collect();
+    if clean.parse::<i64>().is_ok() || clean.parse::<f64>().is_ok() {
+        Some(format!("{sign}{clean}"))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `ty` names a `Context` type outside string literals.
+fn is_context_type(ty: &str) -> bool {
+    let bytes = ty.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'"' | b'\'') {
+            i = string_literal_at(ty, i).map_or(bytes.len(), |(_, e)| e);
+            continue;
+        }
+        if bytes[i..].starts_with(b"Context") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Extracts the argument slice of a `Field(...)` or `<module>.Field(...)` call.
+fn field_call_args(expr: &str) -> Option<&str> {
+    let e = strip_parens(expr.trim());
+    let (end, callee) = dotted_name(e, 0);
+    if callee != "Field" && !callee.ends_with(".Field") {
+        return None;
+    }
+    if e.as_bytes().get(end) != Some(&b'(') {
+        return None;
+    }
+    let close = find_balanced(e, end)?;
+    (close == e.len() - 1).then_some(&e[end + 1..close])
+}
+
 /// `Field(default, ...)`/`Field(default=...)` gives a default; `Field(...)` or a
 /// `Field(description=...)` with no default leaves the parameter required.
-fn field_has_default(field_call: &str) -> bool {
-    let inner = field_call
-        .strip_prefix("Field(")
-        .and_then(|r| r.strip_suffix(')'))
-        .unwrap_or("");
+fn field_has_default(inner: &str) -> bool {
     let args = split_args(inner);
     if let Some(first) = args.first().map(|a| a.trim()) {
         if !first.is_empty() && top_level_find(first, b'=').is_none() {
@@ -503,8 +658,11 @@ fn field_has_default(field_call: &str) -> bool {
         }
     }
     args.iter().any(|a| {
-        let a = a.trim_start();
-        a.starts_with("default=") || a.starts_with("default_factory=")
+        top_level_find(a, b'=').is_some_and(|eq| match a[..eq].trim() {
+            "default" => a[eq + 1..].trim() != "...",
+            "default_factory" => true,
+            _ => false,
+        })
     })
 }
 
@@ -527,7 +685,29 @@ fn hints_in(text: &str) -> Option<ToolHints> {
 // Symbols
 // ---------------------------------------------------------------------------
 
-fn collect_symbols(src: &str) -> Symbols {
+/// Extracts base class names (last path segment, without generics) from a `class` header,
+/// returning `(bases, header_end_byte)`.
+fn class_bases(src: &str, after_name_pos: usize, line_end: usize) -> (Vec<&str>, usize) {
+    let trimmed = src[after_name_pos..].trim_start();
+    if !trimmed.starts_with('(') {
+        return (Vec::new(), line_end);
+    }
+    let open = src.len() - trimmed.len();
+    let Some(close) = find_balanced(src, open) else {
+        return (Vec::new(), line_end);
+    };
+    let bases = split_args(&src[open + 1..close])
+        .into_iter()
+        .filter_map(|b| {
+            let head = b.trim().split('[').next()?.trim();
+            let last = head.rsplit('.').next().unwrap_or(head);
+            (!last.is_empty()).then_some(last)
+        })
+        .collect();
+    (bases, close)
+}
+
+fn collect_symbols(src: &str, in_string: &[bool]) -> Symbols {
     let mut syms = Symbols::default();
     let lines = line_spans(src);
     let mut idx = 0usize;
@@ -537,7 +717,7 @@ fn collect_symbols(src: &str) -> Symbols {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
         idx += 1;
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || in_string.get(start + indent).copied().unwrap_or(false) {
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("class ") {
@@ -545,11 +725,23 @@ fn collect_symbols(src: &str) -> Symbols {
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
-            let is_enum = rest[name.len()..].trim_start().starts_with('(')
-                && rest
-                    .split(')')
-                    .next()
-                    .is_some_and(|bases| bases.contains("Enum"));
+            let after_name = start + indent + "class ".len() + name.len();
+            let (bases, header_end) = class_bases(src, after_name, end);
+            while idx < lines.len() && lines[idx].0 <= header_end {
+                idx += 1;
+            }
+            let is_enum = bases.iter().any(|b| b.contains("Enum"));
+            let is_mcp_sub = bases
+                .iter()
+                .any(|b| MCP_SERVER_CTORS.contains(b) || syms.mcp_classes.contains(*b));
+            let is_non_mcp_sub = bases
+                .iter()
+                .any(|b| NON_MCP_CTORS.contains(b) || syms.non_mcp_classes.contains(*b));
+            if !name.is_empty() && is_mcp_sub {
+                syms.mcp_classes.insert(name.clone());
+            } else if !name.is_empty() && is_non_mcp_sub {
+                syms.non_mcp_classes.insert(name.clone());
+            }
             let mut members = Vec::new();
             let mut member_indent = None;
             while idx < lines.len() {
@@ -557,7 +749,7 @@ fn collect_symbols(src: &str) -> Symbols {
                 let mline = &src[ms..me];
                 let mt = mline.trim_start();
                 let mi = mline.len() - mt.len();
-                if mt.is_empty() {
+                if mt.is_empty() || in_string.get(ms + mi).copied().unwrap_or(false) {
                     idx += 1;
                     continue;
                 }
@@ -590,7 +782,7 @@ fn collect_symbols(src: &str) -> Symbols {
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
-            if let Some(ret) = function_return(src, start + indent, indent) {
+            if let Some(ret) = function_return(src, in_string, start + indent, indent) {
                 match syms.functions.get_mut(&name) {
                     Some(slot) => *slot = None,
                     None => {
@@ -638,7 +830,12 @@ fn assignment(src: &str, pos: usize) -> Option<(String, usize)> {
 }
 
 /// Expression of the last `return` in the body of the `def` starting at `def_pos`.
-fn function_return(src: &str, def_pos: usize, def_indent: usize) -> Option<String> {
+fn function_return(
+    src: &str,
+    in_string: &[bool],
+    def_pos: usize,
+    def_indent: usize,
+) -> Option<String> {
     let open = def_pos + src[def_pos..].find('(')?;
     let close = find_balanced(src, open)?;
     let colon = close + 1 + top_level_find(&src[close + 1..], b':')?;
@@ -652,6 +849,10 @@ fn function_return(src: &str, def_pos: usize, def_indent: usize) -> Option<Strin
             continue;
         }
         let ind = line.len() - t.len();
+        let line_pos = body_start + s + ind;
+        if in_string.get(line_pos).copied().unwrap_or(false) {
+            continue;
+        }
         if ind <= def_indent {
             break;
         }
@@ -669,7 +870,6 @@ fn function_return(src: &str, def_pos: usize, def_indent: usize) -> Option<Strin
 // Lexing helpers (Python-aware: triple quotes, string prefixes, `#` comments)
 // ---------------------------------------------------------------------------
 
-/// Blanks `#` comments outside strings, keeping byte offsets and newlines.
 /// `true` for every byte inside a string literal (quotes included), for comment-masked text.
 fn string_bytes(masked: &str) -> Vec<bool> {
     let bytes = masked.as_bytes();
@@ -691,11 +891,16 @@ fn string_bytes(masked: &str) -> Vec<bool> {
 
 /// The top-level module names a file imports (`import mcp.types` and `from fastmcp import
 /// FastMCP` give `mcp` and `fastmcp`).
-fn imported_modules(masked: &str) -> Vec<&str> {
-    masked
-        .lines()
-        .filter_map(|line| {
+fn imported_modules<'a>(masked: &'a str, in_string: &[bool]) -> Vec<&'a str> {
+    line_spans(masked)
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let line = &masked[start..end];
             let t = line.trim_start();
+            let indent = line.len() - t.len();
+            if t.is_empty() || in_string.get(start + indent).copied().unwrap_or(false) {
+                return None;
+            }
             let rest = t
                 .strip_prefix("from ")
                 .or_else(|| t.strip_prefix("import "))?;
@@ -707,26 +912,53 @@ fn imported_modules(masked: &str) -> Vec<&str> {
 /// Server constructors whose `.tool` decorator registers an MCP tool.
 const MCP_SERVER_CTORS: &[&str] = &["FastMCP", "MCPServer", "Server", "MCP"];
 
-/// `@agent.tool` (pydantic-ai) and other frameworks also use a `.tool` decorator. A receiver
-/// bound in this file to a call of some other constructor (`agent = Agent(...)`) is not an
-/// MCP server, and neither is an unbound one in a file that imports `pydantic_ai` but not
-/// the MCP SDK. A receiver imported from another module (`from .server import mcp`) is kept.
+/// Constructors from other frameworks whose `.tool` decorator is not an MCP tool.
+const NON_MCP_CTORS: &[&str] = &["Agent", "Tool", "Router", "Blueprint"];
+
+fn is_ctor_or_from_call(callee: &str, known: &[&str], local_classes: &BTreeSet<String>) -> bool {
+    let c = callee.strip_prefix("await ").unwrap_or(callee).trim();
+    let last = c.rsplit('.').next().unwrap_or(c);
+    if known.contains(&last) || local_classes.contains(last) {
+        return true;
+    }
+    if let Some((owner, method)) = c.rsplit_once('.') {
+        let owner_last = owner.rsplit('.').next().unwrap_or(owner);
+        return method.starts_with("from_")
+            && (known.contains(&owner_last) || local_classes.contains(owner_last));
+    }
+    false
+}
+
+/// `@agent.tool` (pydantic-ai) and other frameworks also use a `.tool` decorator. Reject
+/// only when there is positive evidence the receiver is not an MCP server (bound to a
+/// known non-MCP constructor such as `Agent(...)`, or in a file that imports `pydantic_ai`
+/// without `mcp`/`fastmcp`). Factory calls (`build_server(...)`), `FastMCP.from_*(...)`,
+/// subclasses (`class MyServer(FastMCP)`), and imported receivers are kept.
 fn is_mcp_receiver(syms: &Symbols, dec_name: &str, modules: &[&str]) -> bool {
     let Some((receiver, _)) = dec_name.rsplit_once('.') else {
         return true;
     };
     let imports_mcp = modules.iter().any(|m| matches!(*m, "mcp" | "fastmcp"));
+    let imports_non_mcp = modules.contains(&"pydantic_ai");
     match syms.values.get(receiver) {
-        Some(Some(expr)) if expr.contains('(') => {
-            let callee = expr.split('(').next().unwrap_or("").trim();
-            let last = callee.rsplit('.').next().unwrap_or(callee);
-            MCP_SERVER_CTORS.contains(&last)
+        Some(Some(expr)) => {
+            let e = strip_parens(expr.trim());
+            if let Some(open) = e.find('(') {
+                let callee = e[..open].trim();
+                if is_ctor_or_from_call(callee, MCP_SERVER_CTORS, &syms.mcp_classes) {
+                    return true;
+                }
+                if is_ctor_or_from_call(callee, NON_MCP_CTORS, &syms.non_mcp_classes) {
+                    return false;
+                }
+            }
+            imports_mcp || !imports_non_mcp
         }
-        Some(_) => true,
-        None => imports_mcp || !modules.contains(&"pydantic_ai"),
+        Some(None) | None => imports_mcp || !imports_non_mcp,
     }
 }
 
+/// Blanks `#` comments outside strings, keeping byte offsets and newlines.
 fn mask_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = bytes.to_vec();
