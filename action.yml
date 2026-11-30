@@ -41,62 +41,133 @@ inputs:
     description: "mcp-vol-cli crate version to install (empty installs latest)."
     required: false
     default: ""
+  comment:
+    description: "Opt-in: post the report as a single pull request comment, updated in place on later pushes (`true` or `false`). Needs `permissions: pull-requests: write`; skipped with a notice on forks and non-PR events. Never fails the step."
+    required: false
+    default: "false"
+  footer:
+    description: "Add a small `Checked by mcp-vol` line under the PR comment. Set to `false` to leave it out."
+    required: false
+    default: "true"
+  github-token:
+    description: "Token used for the PR comment (only read when `comment: true`)."
+    required: false
+    default: ${{ github.token }}
 
 runs:
   using: "composite"
   steps:
     - name: Install mcp-vol CLI (prebuilt binary fast-path with cargo fallback)
       shell: bash
+      env:
+        MCP_VOL_VERSION: ${{ inputs.version }}
+        MCP_VOL_ACTION_REF: ${{ github.action_ref }}
       run: |
         if ! command -v mcp-vol >/dev/null 2>&1; then
           INSTALL_DIR="$HOME/.local/bin"
           mkdir -p "$INSTALL_DIR"
-          echo "$INSTALL_DIR" >> "$GITHUB_PATH"
+          if command -v cygpath >/dev/null 2>&1; then
+            # Windows: GITHUB_PATH needs a native path so later pwsh/cmd steps find it too.
+            cygpath -w "$INSTALL_DIR" >> "$GITHUB_PATH"
+          else
+            echo "$INSTALL_DIR" >> "$GITHUB_PATH"
+          fi
+          REPO_URL="https://github.com/utkuvolkanuzunhan/MCP-vol"
 
-          TARGET=""
+          # Candidate targets, best first. Linux x64 prefers the static musl build (runs on
+          # every distro and in `container:` jobs); the glibc build is the fallback for
+          # releases that predate it.
+          TARGETS=()
           EXT="tar.gz"
           case "$(uname -s)-$(uname -m)" in
-            Linux-x86_64) TARGET="x86_64-unknown-linux-gnu" ;;
-            Linux-aarch64) TARGET="aarch64-unknown-linux-musl" ;;
-            Darwin-arm64) TARGET="aarch64-apple-darwin" ;;
-            Darwin-x86_64) TARGET="x86_64-apple-darwin" ;;
-            MINGW*-x86_64|MSYS*-x86_64) TARGET="x86_64-pc-windows-msvc"; EXT="zip" ;;
+            Linux-x86_64) TARGETS=(x86_64-unknown-linux-musl x86_64-unknown-linux-gnu) ;;
+            Linux-aarch64) TARGETS=(aarch64-unknown-linux-musl) ;;
+            Darwin-arm64) TARGETS=(aarch64-apple-darwin) ;;
+            Darwin-x86_64) TARGETS=(x86_64-apple-darwin) ;;
+            MINGW*-x86_64|MSYS*-x86_64) TARGETS=(x86_64-pc-windows-msvc); EXT="zip" ;;
           esac
 
-          TAG="latest"
-          if [ -n "${{ inputs.version }}" ]; then
-            TAG="v${{ inputs.version }}"
+          # Pin order: explicit `version` input, then the action's own `@vX.Y.Z` ref,
+          # then the latest release.
+          VERSION="$MCP_VOL_VERSION"
+          if [ -z "$VERSION" ] && [[ "$MCP_VOL_ACTION_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            VERSION="${MCP_VOL_ACTION_REF#v}"
+          fi
+          if [ -n "$VERSION" ]; then
+            TAG="v$VERSION"
+          else
+            # The /releases/latest redirect needs no API call, so it is not rate limited.
+            TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$REPO_URL/releases/latest" 2>/dev/null | sed -n 's|.*/releases/tag/\(v[^/]*\)$|\1|p' || true)"
           fi
 
+          verify_sha256() {
+            # $1 archive, $2 checksum file. A missing checksum tool skips the check.
+            local want got
+            want="$(awk '{print tolower($1); exit}' "$2")"
+            if command -v sha256sum >/dev/null 2>&1; then
+              got="$(sha256sum "$1" | awk '{print $1}')"
+            elif command -v shasum >/dev/null 2>&1; then
+              got="$(shasum -a 256 "$1" | awk '{print $1}')"
+            else
+              return 0
+            fi
+            [ -n "$want" ] && [ "$want" = "$got" ]
+          }
+
+          try_target() {
+            local target="$1" base tmp bin
+            base="mcp-vol-${TAG}-${target}.${EXT}"
+            tmp="$(mktemp -d)"
+            if ! curl -fsL "$REPO_URL/releases/download/${TAG}/${base}" -o "$tmp/$base"; then
+              rm -rf "$tmp"; return 1
+            fi
+            if curl -fsL "$REPO_URL/releases/download/${TAG}/${base}.sha256" -o "$tmp/sum" \
+              && ! verify_sha256 "$tmp/$base" "$tmp/sum"; then
+              echo "::warning::mcp-vol: checksum mismatch for $base; not using it."
+              rm -rf "$tmp"; return 1
+            fi
+            mkdir -p "$tmp/x"
+            # Extract everything: archives store `./mcp-vol`, so naming a member is fragile.
+            if [ "$EXT" = "tar.gz" ]; then
+              tar -xzf "$tmp/$base" -C "$tmp/x" || { rm -rf "$tmp"; return 1; }
+              bin="mcp-vol"
+            else
+              unzip -oq "$tmp/$base" -d "$tmp/x" || { rm -rf "$tmp"; return 1; }
+              bin="mcp-vol.exe"
+            fi
+            if [ ! -f "$tmp/x/$bin" ]; then
+              rm -rf "$tmp"; return 1
+            fi
+            chmod +x "$tmp/x/$bin"
+            # A binary that cannot start here (e.g. glibc too old) is not installed.
+            if ! "$tmp/x/$bin" --version >/dev/null 2>&1; then
+              echo "::notice::mcp-vol: $base does not run on this runner; trying the next option."
+              rm -rf "$tmp"; return 1
+            fi
+            cp "$tmp/x/$bin" "$INSTALL_DIR/$bin"
+            rm -rf "$tmp"
+          }
+
           DOWNLOADED=0
-          if [ -n "$TARGET" ]; then
-            if [ "$TAG" = "latest" ]; then
-              TAG="$(curl -fsSL https://api.github.com/repos/utkuvolkanuzunhan/MCP-vol/releases/latest | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-            fi
-            if [ -n "$TAG" ]; then
-              URL="https://github.com/utkuvolkanuzunhan/MCP-vol/releases/download/${TAG}/mcp-vol-${TAG}-${TARGET}.${EXT}"
-              TMP_ARCHIVE="$(mktemp)"
-              if curl -fsSL "$URL" -o "$TMP_ARCHIVE"; then
-                if [ "$EXT" = "tar.gz" ]; then
-                  tar -xzf "$TMP_ARCHIVE" -C "$INSTALL_DIR" mcp-vol
-                  chmod +x "$INSTALL_DIR/mcp-vol"
-                else
-                  unzip -oq "$TMP_ARCHIVE" mcp-vol.exe -d "$INSTALL_DIR"
-                fi
+          if [ -n "$TAG" ]; then
+            for target in "${TARGETS[@]}"; do
+              if try_target "$target"; then
                 DOWNLOADED=1
+                echo "mcp-vol: installed prebuilt $TAG ($target)"
+                break
               fi
-              rm -f "$TMP_ARCHIVE"
-            fi
+            done
           fi
 
           if [ "$DOWNLOADED" -eq 0 ]; then
+            echo "::notice::mcp-vol: no usable prebuilt binary; building with cargo (takes a few minutes)."
             if ! command -v cargo >/dev/null 2>&1; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
               echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
               export PATH="$HOME/.cargo/bin:$PATH"
             fi
-            if [ -n "${{ inputs.version }}" ]; then
-              cargo install mcp-vol-cli --locked --version "${{ inputs.version }}"
+            if [ -n "$VERSION" ]; then
+              cargo install mcp-vol-cli --locked --version "$VERSION"
             else
               cargo install mcp-vol-cli --locked
             fi
@@ -105,42 +176,98 @@ runs:
 
     - name: Run mcp-vol audit
       shell: bash
+      env:
+        MCP_VOL_COMMENT: ${{ inputs.comment }}
+        MCP_VOL_FOOTER: ${{ inputs.footer }}
+        MCP_VOL_PR_NUMBER: ${{ github.event.pull_request.number }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        # Inputs reach the script only through the environment, never spliced into its
+        # text: quotes in `stdio` cannot break the script or run as shell code.
+        INPUT_SCAN: ${{ inputs.scan }}
+        INPUT_FILE: ${{ inputs.file }}
+        INPUT_STDIO: ${{ inputs.stdio }}
+        INPUT_HTTP: ${{ inputs.http }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_TIMEOUT_SECS: ${{ inputs.timeout-secs }}
+        INPUT_SARIF_OUTPUT: ${{ inputs.sarif-output }}
       run: |
-        if [ -n "${{ inputs.scan }}" ]; then
-          ARGS=(scan "${{ inputs.scan }}" --format "${{ inputs.format }}" --fail-on "${{ inputs.fail-on }}")
-          if [ -n "${{ inputs.sarif-output }}" ]; then
-            mcp-vol scan "${{ inputs.scan }}" --format sarif --fail-on none > "${{ inputs.sarif-output }}"
-          fi
+        if [ -n "$INPUT_SCAN" ]; then
+          SRC_ARGS=(scan "$INPUT_SCAN")
         else
-          ARGS=(check --format "${{ inputs.format }}" --fail-on "${{ inputs.fail-on }}" --timeout-secs "${{ inputs.timeout-secs }}")
-          if [ -n "${{ inputs.stdio }}" ]; then
-            ARGS+=(--stdio "${{ inputs.stdio }}")
-          elif [ -n "${{ inputs.http }}" ]; then
-            ARGS+=(--http "${{ inputs.http }}")
-          elif [ -n "${{ inputs.file }}" ]; then
-            ARGS+=("${{ inputs.file }}")
+          SRC_ARGS=(check --timeout-secs "$INPUT_TIMEOUT_SECS")
+          if [ -n "$INPUT_STDIO" ]; then
+            SRC_ARGS+=(--stdio "$INPUT_STDIO")
+          elif [ -n "$INPUT_HTTP" ]; then
+            SRC_ARGS+=(--http "$INPUT_HTTP")
+          elif [ -n "$INPUT_FILE" ]; then
+            SRC_ARGS+=("$INPUT_FILE")
           else
-            echo "::error::Provide one of `scan`, `file`, `stdio`, or `http` input to mcp-vol action."
+            echo "::error::Provide one of \`scan\`, \`file\`, \`stdio\`, or \`http\` input to mcp-vol action."
             exit 2
           fi
+        fi
 
-          if [ -n "${{ inputs.sarif-output }}" ]; then
-            SARIF_ARGS=(check --format sarif --fail-on none --timeout-secs "${{ inputs.timeout-secs }}")
-            if [ -n "${{ inputs.stdio }}" ]; then
-              SARIF_ARGS+=(--stdio "${{ inputs.stdio }}")
-            elif [ -n "${{ inputs.http }}" ]; then
-              SARIF_ARGS+=(--http "${{ inputs.http }}")
-            else
-              SARIF_ARGS+=("${{ inputs.file }}")
+        if [ -n "$INPUT_SARIF_OUTPUT" ]; then
+          mcp-vol "${SRC_ARGS[@]}" --format sarif --fail-on none > "$INPUT_SARIF_OUTPUT"
+        fi
+
+        STATUS=0
+        OUTPUT="$(mcp-vol "${SRC_ARGS[@]}" --format "$INPUT_FORMAT" --fail-on "$INPUT_FAIL_ON")" || STATUS=$?
+        echo "$OUTPUT"
+        if [ "$INPUT_FORMAT" = "markdown" ] && [ -n "$GITHUB_STEP_SUMMARY" ]; then
+          echo "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        # Opt-in pull request comment (`comment: true`). One comment per pull request, updated
+        # in place on later pushes. Never changes the step result: problems become a notice.
+        if [ "$MCP_VOL_COMMENT" = "true" ]; then
+          post_comment() {
+            if [ -z "$MCP_VOL_PR_NUMBER" ]; then
+              echo "::notice::mcp-vol: \`comment: true\` only applies to pull_request events; no comment posted."
+              return 0
             fi
-            mcp-vol "${SARIF_ARGS[@]}" > "${{ inputs.sarif-output }}"
+            if ! command -v jq >/dev/null 2>&1; then
+              echo "::notice::mcp-vol: jq is not installed on this runner; no comment posted."
+              return 0
+            fi
+            local report marker body api comment_id page ids
+            if [ "$INPUT_FORMAT" = "markdown" ]; then
+              report="$OUTPUT"
+            else
+              report="$(mcp-vol "${SRC_ARGS[@]}" --format markdown --fail-on "$INPUT_FAIL_ON" 2>/dev/null)" || [ $? -eq 1 ] || return 1
+            fi
+            marker="<!-- mcp-vol-pr-comment -->"
+            if [ "${#report}" -gt 60000 ]; then
+              report="${report:0:60000}"$'\n\n'"_Report truncated. The full report is in the job summary._"
+            fi
+            body="$marker"$'\n'"$report"
+            if [ "$MCP_VOL_FOOTER" != "false" ]; then
+              body+=$'\n\n'"<sub>Checked by [mcp-vol](https://github.com/utkuvolkanuzunhan/MCP-vol)</sub>"
+            fi
+            api="${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}"
+            comment_id=""
+            for page in 1 2 3 4 5 6 7 8 9 10; do
+              ids="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "$api/issues/$MCP_VOL_PR_NUMBER/comments?per_page=100&page=$page")" || return 1
+              comment_id="$(printf '%s' "$ids" | jq -r --arg m "$marker" '[.[] | select(.body | startswith($m))][0].id // empty')"
+              if [ -n "$comment_id" ] || [ "$(printf '%s' "$ids" | jq 'length')" -lt 100 ]; then
+                break
+              fi
+            done
+            if [ -n "$comment_id" ]; then
+              jq -n --arg body "$body" '{body: $body}' | curl -fsSL -o /dev/null -X PATCH \
+                -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "$api/issues/comments/$comment_id" --data-binary @- || return 1
+            else
+              jq -n --arg body "$body" '{body: $body}' | curl -fsSL -o /dev/null -X POST \
+                -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "$api/issues/$MCP_VOL_PR_NUMBER/comments" --data-binary @- || return 1
+            fi
+          }
+          if ! post_comment; then
+            echo "::notice::mcp-vol: could not post the pull request comment. The workflow needs \`permissions: pull-requests: write\`; pull requests from forks only get a read-only token. The audit result above is unaffected."
           fi
         fi
 
-        OUTPUT="$(mcp-vol "${ARGS[@]}")"
-        STATUS=$?
-        echo "$OUTPUT"
-        if [ "${{ inputs.format }}" = "markdown" ] && [ -n "$GITHUB_STEP_SUMMARY" ]; then
-          echo "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
-        fi
         exit $STATUS

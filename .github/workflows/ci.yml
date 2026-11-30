@@ -103,3 +103,28 @@ jobs:
         run: |
           cargo build --bin mcp-vol
           ./target/debug/mcp-vol check --stdio "./target/debug/mcp-vol mcp" --fail-on info --format text
+
+  # Runs the published action exactly as users do (`uses: ./`), against the latest
+  # GitHub release: catches archive-layout and glibc problems that unit tests cannot see.
+  # ubuntu-22.04 has an older glibc than the build machines.
+  action:
+    name: Action install (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the action on the sample catalog
+        uses: ./
+        with:
+          file: examples/sample_tools.json
+          format: text
+          fail-on: none
+          sarif-output: action.sarif
+      - name: Installed binary is on PATH and the SARIF report exists
+        shell: bash
+        run: |
+          mcp-vol --version
+          test -s action.sarif

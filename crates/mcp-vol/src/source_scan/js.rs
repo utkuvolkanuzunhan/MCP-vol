@@ -89,13 +89,21 @@ pub(crate) fn scan(file_path: &str, src: &str, globals: &Symbols) -> Vec<ToolSpe
     let mut tools: Vec<(usize, ToolSpec)> = Vec::new();
     let mut claimed: Vec<(usize, usize)> = Vec::new();
 
+    // `const help = "call server.tool( to register"` is text, not a call: matches inside a
+    // string literal are skipped, and an unbalanced match never ends the search early.
+    let in_literal = literal_bytes(&masked);
     for method in [".registerTool(", ".tool(", ".addTool("] {
         let mut from = 0usize;
         while let Some(rel) = masked[from..].find(method) {
             let pos = from + rel;
             let open = pos + method.len() - 1;
+            if in_literal.get(pos).copied().unwrap_or(false) {
+                from = open + 1;
+                continue;
+            }
             let Some(close) = find_balanced(&masked, open, b'(', b')') else {
-                break;
+                from = open + 1;
+                continue;
             };
             from = open + 1;
             let args = split_top_level_args(&masked[open + 1..close]);
@@ -385,7 +393,7 @@ impl Eval<'_> {
             return Some(lit);
         }
         if e.starts_with('`') && template_end(e) == Some(e.len() - 1) {
-            return Some(self.template(&e[1..e.len() - 1], depth));
+            return self.template(&e[1..e.len() - 1], depth);
         }
         // `cond ? "a" : "b"`: either branch is what a model may see; take the first.
         if let Some((_, then, other)) = split_ternary(e) {
@@ -399,17 +407,15 @@ impl Eval<'_> {
                 return parts.iter().find_map(|p| self.string(p, depth + 1));
             }
         }
+        // `"a" + B + "c"`: known only when every part is, so an unknown piece makes the
+        // whole value unresolved instead of a silently shortened text.
         let parts = split_top_level_op(e, "+");
         if parts.len() > 1 {
             let mut out = String::new();
-            let mut known = false;
             for p in parts {
-                if let Some(s) = self.string(p, depth + 1) {
-                    out.push_str(&s);
-                    known = true;
-                }
+                out.push_str(&self.interpolated(p, depth + 1)?);
             }
-            return known.then_some(out);
+            return Some(out);
         }
         // `[...].join(sep)` and `"...".trim()`.
         let segs = split_chain(e);
@@ -447,7 +453,35 @@ impl Eval<'_> {
         None
     }
 
-    fn template(&self, body: &str, depth: usize) -> String {
+    /// A piece spliced into a string (`${X}` or `+ X`): a string, or a number or boolean
+    /// constant in its JavaScript text form (`const LIMIT = 50` gives `"50"`).
+    fn interpolated(&self, expr: &str, depth: usize) -> Option<String> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        if let Some(s) = self.string(expr, depth) {
+            return Some(s);
+        }
+        let mut e = strip_parens(strip_type_suffix(expr.trim())).to_string();
+        for _ in 0..MAX_DEPTH {
+            if e == "true" || e == "false" {
+                return Some(e);
+            }
+            if !e.is_empty()
+                && e.bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'.' || b == b'_')
+                && e.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            {
+                return Some(js_number_text(&e));
+            }
+            let next = self.deref(&e)?.to_string();
+            e = strip_parens(strip_type_suffix(next.trim())).to_string();
+        }
+        None
+    }
+
+    /// The text of a template literal body; `None` when any `${...}` part is unknown.
+    fn template(&self, body: &str, depth: usize) -> Option<String> {
         let bytes = body.as_bytes();
         let mut out = String::new();
         let mut i = 0usize;
@@ -472,9 +506,7 @@ impl Eval<'_> {
                 b'$' if bytes.get(i + 1) == Some(&b'{') => {
                     out.push_str(&body[lit_start..i]);
                     let end = find_balanced(body, i + 1, b'{', b'}').unwrap_or(bytes.len() - 1);
-                    if let Some(s) = self.string(&body[i + 2..end], depth + 1) {
-                        out.push_str(&s);
-                    }
+                    out.push_str(&self.interpolated(&body[i + 2..end], depth + 1)?);
                     i = end + 1;
                     lit_start = i;
                 }
@@ -482,7 +514,7 @@ impl Eval<'_> {
             }
         }
         out.push_str(&body[lit_start.min(body.len())..]);
-        out
+        Some(out)
     }
 
     fn bool(&self, expr: &str, depth: usize) -> Option<bool> {
@@ -1180,6 +1212,62 @@ pub(crate) fn mask_comments(src: &str) -> String {
         i += 1;
     }
     String::from_utf8(out).unwrap_or_else(|_| src.to_string())
+}
+
+/// `1_000` and `50.0` as JavaScript prints them (`"1000"`, `"50"`).
+fn js_number_text(lit: &str) -> String {
+    let digits = lit.replace('_', "");
+    match digits.split_once('.') {
+        Some((int, frac)) if frac.bytes().all(|b| b == b'0') => int.to_string(),
+        Some((int, frac)) => format!("{int}.{}", frac.trim_end_matches('0')),
+        None => digits,
+    }
+}
+
+/// For text from [`mask_comments`]: `true` for every byte inside a string or template
+/// literal's text (quotes included), `false` for code, including `${...}` expressions.
+fn literal_bytes(masked: &str) -> Vec<bool> {
+    let bytes = masked.as_bytes();
+    let mut out = vec![false; bytes.len()];
+    let mut template_stack: Vec<usize> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    let mark = |out: &mut Vec<bool>, from: usize, to: usize| {
+        for o in out.iter_mut().take(to.min(bytes.len())).skip(from) {
+            *o = true;
+        }
+    };
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let end = skip_simple_string(bytes, i);
+                mark(&mut out, i, end);
+                i = end;
+                continue;
+            }
+            b'`' => {
+                let end = skip_template(bytes, i + 1, &mut template_stack, brace_depth);
+                mark(&mut out, i, end);
+                i = end;
+                continue;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => {
+                if template_stack.last() == Some(&brace_depth) {
+                    template_stack.pop();
+                    brace_depth = brace_depth.saturating_sub(1);
+                    let end = skip_template(bytes, i + 1, &mut template_stack, brace_depth);
+                    mark(&mut out, i, end);
+                    i = end;
+                    continue;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
 }
 
 fn regex_can_start(last_sig: u8, last_word: &str) -> bool {
