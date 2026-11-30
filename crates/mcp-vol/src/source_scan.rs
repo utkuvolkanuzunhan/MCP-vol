@@ -109,9 +109,10 @@ pub fn scan_path(path: &Path) -> Result<SourceScanReport> {
         }
     }
 
+    let cwd = std::env::current_dir().ok();
     for (file_path, lang, content) in sources {
         files_scanned += 1;
-        let display_path = display_path(&file_path);
+        let display_path = display_path(&file_path, cwd.as_deref());
 
         let extracted = if lang == SourceLanguage::TypeScript {
             js::scan(&display_path, &content, &ts_exports)
@@ -135,13 +136,40 @@ pub fn scan_path(path: &Path) -> Result<SourceScanReport> {
 
 /// The path reported in `source_location.file`: the scanned path as the caller gave it,
 /// joined with the file's place below it, with `./` segments dropped and `/` separators.
-/// `scan ./src` therefore reports `src/server.ts`, the same as `scan src/server.ts`, so SARIF
-/// URIs resolve from the directory the scan ran in (the repository root in CI) and GitHub
-/// code scanning can place the alert on the right file.
-fn display_path(file_path: &Path) -> String {
+/// Absolute paths under the current working directory are reported relative to it, so
+/// `scan /repo/src` and `scan ./src` both report `src/server.ts` and SARIF URIs resolve
+/// from the repository root in CI. Absolute paths outside the current working directory
+/// stay absolute.
+fn display_path(file_path: &Path, cwd: Option<&Path>) -> String {
+    use std::borrow::Cow;
     use std::path::Component;
+
+    let effective: Cow<'_, Path> = if file_path.is_absolute() {
+        cwd.and_then(|cwd| {
+            if let Some(rel) = file_path
+                .strip_prefix(cwd)
+                .ok()
+                .filter(|r| !r.components().any(|c| c == Component::ParentDir))
+            {
+                Some(Cow::Borrowed(rel))
+            } else if let (Ok(canon_file), Ok(canon_cwd)) =
+                (fs::canonicalize(file_path), fs::canonicalize(cwd))
+            {
+                canon_file
+                    .strip_prefix(&canon_cwd)
+                    .ok()
+                    .map(|rel| Cow::Owned(rel.to_path_buf()))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(Cow::Borrowed(file_path))
+    } else {
+        Cow::Borrowed(file_path)
+    };
+
     let mut out = String::new();
-    for component in file_path.components() {
+    for component in effective.components() {
         let part = match component {
             Component::CurDir => continue,
             Component::RootDir => {
@@ -239,12 +267,12 @@ fn collect_source_files(
 // ---------------------------------------------------------------------------
 
 fn scan_rust(file_path: &str, src: &str) -> Vec<ToolSpec> {
-    let structs = parse_rust_structs(src);
-    let mut tools = Vec::new();
     // Comments and string contents blanked, offsets kept: matches are only searched for in
     // real code, so `// #[tool(...)]` or a doc string mentioning `Tool::new(` is no tool,
     // and quotes inside raw strings cannot unbalance the bracket search.
     let masked = mask_rust_comments_and_strings(src);
+    let structs = parse_rust_structs(src, &masked);
+    let mut tools = Vec::new();
 
     // Pattern A: `#[tool(...)]` or `#[rmcp::tool(...)]` attributes.
     let bytes = masked.as_bytes();
@@ -267,7 +295,9 @@ fn scan_rust(file_path: &str, src: &str) -> Vec<ToolSpec> {
                     // Collect doc comments before or after the attribute and locate the `fn` item.
                     let leading_doc = collect_rust_doc_comments_before(src, i);
                     let after_attr = &src[attr_end + 1..];
-                    let (trailing_doc, fn_offset_rel) = collect_rust_doc_and_fn_after(after_attr);
+                    let masked_after = &masked[attr_end + 1..];
+                    let (trailing_doc, fn_offset_rel) =
+                        collect_rust_doc_and_fn_after(after_attr, masked_after);
 
                     if let Some(fn_rel) = fn_offset_rel {
                         let fn_start = attr_end + 1 + fn_rel;
@@ -349,13 +379,18 @@ fn scan_rust(file_path: &str, src: &str) -> Vec<ToolSpec> {
                 .collect();
             if args.len() >= 2 {
                 if let Some(name) = parse_rust_string(args[0].trim()) {
-                    let desc = parse_rust_string(args[1].trim());
+                    let desc_arg = args[1].trim();
+                    let desc = parse_rust_string(desc_arg);
+                    let desc_unresolved = !desc_arg.is_empty() && desc.is_none();
                     let schema = args
                         .get(2)
                         .and_then(|a| extract_json_object_from_expr(a))
                         .unwrap_or_else(empty_object_schema);
-                    let spec = ToolSpec::new(name, desc, schema)
+                    let mut spec = ToolSpec::new(name, desc, schema)
                         .with_source_location(byte_to_location(file_path, src, pos));
+                    if desc_unresolved {
+                        spec = spec.with_unresolved("/description");
+                    }
                     tools.push(spec);
                 }
             }
@@ -428,6 +463,12 @@ fn parse_rust_string(s: &str) -> Option<String> {
                 'r' => out.push('\r'),
                 '0' => out.push('\0'),
                 '\n' => {
+                    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                        chars.next();
+                    }
+                }
+                '\r' if chars.peek() == Some(&'\n') => {
+                    chars.next();
                     while chars.peek().is_some_and(|c| c.is_whitespace()) {
                         chars.next();
                     }
@@ -581,22 +622,31 @@ struct RustField {
     optional: bool,
 }
 
-fn parse_rust_structs(src: &str) -> BTreeMap<String, Vec<RustField>> {
+fn parse_rust_structs(src: &str, masked: &str) -> BTreeMap<String, Vec<RustField>> {
     let mut out = BTreeMap::new();
+    let masked_bytes = masked.as_bytes();
     let mut search_from = 0usize;
-    while let Some(rel) = src[search_from..].find("struct ") {
+    while let Some(rel) = masked[search_from..].find("struct ") {
         let pos = search_from + rel;
-        let after = &src[pos + "struct ".len()..];
+        let prev_ok = pos == 0 || {
+            let b = masked_bytes[pos - 1];
+            !b.is_ascii_alphanumeric() && b != b'_'
+        };
+        if !prev_ok {
+            search_from = pos + "struct ".len();
+            continue;
+        }
+        let after = &masked[pos + "struct ".len()..];
         let name: String = after
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_')
             .collect();
         if name.is_empty() {
-            search_from = pos + 7;
+            search_from = pos + "struct ".len();
             continue;
         }
         let rest_start = pos + "struct ".len() + name.len();
-        let rest = &src[rest_start..];
+        let rest = &masked[rest_start..];
         let Some(brace_rel) = rest.find('{') else {
             search_from = rest_start;
             continue;
@@ -607,8 +657,9 @@ fn parse_rust_structs(src: &str) -> BTreeMap<String, Vec<RustField>> {
             continue;
         }
         let brace_pos = rest_start + brace_rel;
-        let Some(brace_end) = find_balanced(src, brace_pos, b'{', b'}') else {
-            break;
+        let Some(brace_end) = find_balanced_unquoted(masked, brace_pos, b'{', b'}') else {
+            search_from = brace_pos + 1;
+            continue;
         };
         let body = &src[brace_pos + 1..brace_end];
         let fields = parse_rust_struct_fields(body);
@@ -638,7 +689,7 @@ fn parse_rust_struct_fields(body: &str) -> Vec<RustField> {
             continue;
         }
         if line.starts_with("#[") {
-            if let Some(d) = extract_kv_string(line, "description") {
+            if let RustValue::Literal(d) = rust_kv_string(line, "description") {
                 pending_schemars_desc = Some(d);
             }
             continue;
@@ -733,6 +784,8 @@ fn rust_type_to_json_type(ty: &str) -> &'static str {
         .trim();
     match inner {
         "String" | "&str" | "Cow<str>" => "string",
+        other if other.starts_with("&'") && other.ends_with(" str") => "string",
+        other if other.starts_with("Cow<") && other.ends_with("str>") => "string",
         "bool" => "boolean",
         "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128"
         | "usize" => "integer",
@@ -785,31 +838,75 @@ fn collect_rust_doc_comments_before(src: &str, attr_start: usize) -> String {
     lines.join(" ")
 }
 
-fn collect_rust_doc_and_fn_after(after: &str) -> (String, Option<usize>) {
+fn collect_rust_doc_and_fn_after(after: &str, masked_after: &str) -> (String, Option<usize>) {
     let mut docs = Vec::new();
-    let mut offset = 0usize;
-    for raw_line in after.split_inclusive('\n') {
-        let trimmed = raw_line.trim();
-        if let Some(doc) = trimmed.strip_prefix("///") {
-            let clean = doc.trim();
-            if !clean.is_empty() {
-                docs.push(clean.to_string());
+    let bytes = masked_after.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        if bytes[pos].is_ascii_whitespace() {
+            let ws_start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
             }
-        } else if trimmed.contains("fn ") {
-            if let Some(rel) = raw_line.find("fn ") {
-                return (docs.join(" "), Some(offset + rel));
+            if let Some(slice) = after.get(ws_start..pos) {
+                for raw_line in slice.lines() {
+                    if let Some(doc) = raw_line.trim().strip_prefix("///") {
+                        let clean = doc.trim();
+                        if !clean.is_empty() {
+                            docs.push(clean.to_string());
+                        }
+                    }
+                }
             }
-        } else if !trimmed.is_empty()
-            && !trimmed.starts_with("#[")
-            && !trimmed.starts_with("//")
-            && !trimmed.starts_with("pub")
-            && !trimmed.starts_with("async")
-        {
-            break;
+            continue;
         }
-        offset += raw_line.len();
+
+        if masked_after[pos..].starts_with("#[") {
+            match find_balanced_unquoted(masked_after, pos + 1, b'[', b']') {
+                Some(end) => {
+                    pos = end + 1;
+                    continue;
+                }
+                None => break,
+            }
+        }
+
+        if let Some(after_pub) = strip_rust_keyword(&masked_after[pos..], "pub") {
+            pos = masked_after.len() - after_pub.len();
+            let ws = masked_after[pos..].len() - masked_after[pos..].trim_start().len();
+            if let Some(end) = find_balanced_unquoted(masked_after, pos + ws, b'(', b')') {
+                pos = end + 1;
+            }
+            continue;
+        }
+
+        if let Some(rest) = strip_rust_keyword(&masked_after[pos..], "async")
+            .or_else(|| strip_rust_keyword(&masked_after[pos..], "unsafe"))
+            .or_else(|| strip_rust_keyword(&masked_after[pos..], "const"))
+            .or_else(|| strip_rust_keyword(&masked_after[pos..], "extern"))
+        {
+            pos = masked_after.len() - rest.len();
+            continue;
+        }
+
+        if strip_rust_keyword(&masked_after[pos..], "fn").is_some() {
+            return (docs.join(" "), Some(pos));
+        }
+
+        break;
     }
+
     (docs.join(" "), None)
+}
+
+fn strip_rust_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(kw)?;
+    match rest.as_bytes().first().copied() {
+        None => Some(rest),
+        Some(b) if !b.is_ascii_alphanumeric() && b != b'_' => Some(rest),
+        _ => None,
+    }
 }
 
 /// `masked` is the same text with comments and strings blanked
@@ -920,7 +1017,7 @@ fn scan_go(file_path: &str, src: &str) -> Vec<ToolSpec> {
                 search_from = open + 1;
                 continue;
             };
-            let args = split_top_level_args(&code[open + 1..close]);
+            let args = split_top_level_args_go(&code[open + 1..close]);
             if let Some(name) = args.first().and_then(|a| parse_go_string_expr(a, &consts)) {
                 let spec = if ctor == "NewTool(" {
                     build_mcp_go_tool(name, &args[1..], &structs, &consts)
@@ -1110,7 +1207,7 @@ fn parse_mcp_go_property(
     inner: &str,
     consts: &BTreeMap<String, String>,
 ) -> Option<(String, Value, bool)> {
-    let args = split_top_level_args(inner);
+    let args = split_top_level_args_go(inner);
     let pname = parse_go_string_expr(args.first()?, consts)?;
     let mut prop = Map::new();
     let json_type = match func {
@@ -1154,7 +1251,7 @@ fn apply_mcp_go_property_options(
                 }
             }
             "Enum" => {
-                let raw = split_top_level_args(inner);
+                let raw = split_top_level_args_go(inner);
                 let vals: Vec<Value> = raw
                     .iter()
                     .filter_map(|v| parse_go_string_expr(v, consts))
@@ -1195,20 +1292,27 @@ fn apply_mcp_go_property_options(
                 };
                 let mut items = Map::new();
                 items.insert("type".into(), json!(item_type));
-                apply_mcp_go_property_options(&mut items, &split_top_level_args(inner), consts);
+                let item_opts = split_top_level_args_go(inner);
+                apply_mcp_go_property_options(&mut items, &item_opts, consts);
                 prop.insert("items".into(), Value::Object(items));
             }
             "WithStringEnumItems" => {
                 let mut items = Map::new();
                 items.insert("type".into(), json!("string"));
                 if let Some(open) = inner.find('{') {
-                    if let Some(close) = find_balanced(inner, open, b'{', b'}') {
-                        let vals: Vec<Value> = split_top_level_args(&inner[open + 1..close])
+                    if let Some(close) = find_balanced_go(inner, open, b'{', b'}') {
+                        let raw = split_top_level_args_go(&inner[open + 1..close]);
+                        let non_empty = raw.iter().filter(|r| !r.trim().is_empty()).count();
+                        let vals: Vec<Value> = raw
                             .iter()
                             .filter_map(|v| parse_go_string_expr(v, consts))
                             .map(Value::String)
                             .collect();
-                        items.insert("enum".into(), Value::Array(vals));
+                        // Only record enums we fully resolved, matching `Enum(...)` above, so
+                        // non-literal slice entries never become an unsatisfiable `enum: []`.
+                        if vals.len() == non_empty {
+                            items.insert("enum".into(), Value::Array(vals));
+                        }
                     }
                 }
                 prop.insert("items".into(), Value::Object(items));
@@ -1228,7 +1332,7 @@ fn parse_go_annotation_literal(
     let Some(open) = expr.find('{') else {
         return hints;
     };
-    let Some(close) = find_balanced(expr, open, b'{', b'}') else {
+    let Some(close) = find_balanced_go(expr, open, b'{', b'}') else {
         return hints;
     };
     for (key, value) in parse_go_composite_fields(&expr[open + 1..close]) {
@@ -1300,14 +1404,14 @@ fn go_call_parts(expr: &str) -> Option<(&str, Option<&str>, &str)> {
     if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return None;
     }
-    let close = find_balanced(e, open, b'(', b')')?;
+    let close = find_balanced_go(e, open, b'(', b')')?;
     Some((name, type_arg, &e[open + 1..close]))
 }
 
 /// Parses `Key: value` entries of a Go composite literal body into a map of raw value slices.
 fn parse_go_composite_fields(body: &str) -> BTreeMap<&str, &str> {
     let mut out = BTreeMap::new();
-    for entry in split_top_level_args(body) {
+    for entry in split_top_level_args_go(body) {
         if let Some((key, value)) = entry.split_once(':') {
             let key = key.trim();
             if !key.is_empty() && key.chars().all(|c| c.is_alphanumeric() || c == '_') {
@@ -1347,18 +1451,32 @@ fn parse_go_string_expr(expr: &str, consts: &BTreeMap<String, String>) -> Option
     }
 }
 
-/// Resolves a call whose last argument is a static string; formatting calls are rejected because
-/// their output differs from any single argument.
+/// Resolves only allow-listed pass-through and translation calls (`string(x)`,
+/// `strings.TrimSpace(x)`, `t(key, default)`); arbitrary calls like `strings.Join` or
+/// `os.Getenv` return `None` so descriptions become `unresolved` and dynamic names are skipped.
 fn resolve_go_string_call(expr: &str, consts: &BTreeMap<String, String>) -> Option<String> {
-    let (func, _, inner) = go_call_parts(expr)?;
-    if func.starts_with("Sprint")
-        || matches!(func, "Errorf" | "RawMessage")
-        || !expr.trim_end().ends_with(')')
-    {
+    let e = expr.trim();
+    let (func, type_arg, inner) = go_call_parts(e)?;
+    if type_arg.is_some() || !e.ends_with(')') {
         return None;
     }
-    let last = split_top_level_args(inner).pop()?;
-    parse_go_string_expr(last, consts)
+    let open = e.find('(')?;
+    if find_balanced_go(e, open, b'(', b')') != Some(e.len() - 1) {
+        return None;
+    }
+    let args: Vec<&str> = split_top_level_args_go(inner)
+        .into_iter()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .collect();
+    match (func, args.as_slice()) {
+        ("string", [arg]) => parse_go_string_expr(arg, consts),
+        ("TrimSpace", [arg]) => parse_go_string_expr(arg, consts).map(|s| s.trim().to_string()),
+        ("t" | "T" | "tr" | "Tr" | "translate" | "Translate", [_key, default]) => {
+            parse_go_string_expr(default, consts)
+        }
+        _ => None,
+    }
 }
 
 fn split_go_concat(s: &str) -> Vec<&str> {
@@ -1406,17 +1524,20 @@ fn parse_go_string_consts(code: &str) -> BTreeMap<String, String> {
     while idx < lines.len() {
         let mut joined = lines[idx].trim().to_string();
         idx += 1;
-        while joined.ends_with('+') && idx < lines.len() {
-            joined.push(' ');
-            joined.push_str(lines[idx].trim());
-            idx += 1;
-        }
-        // A raw string spanning lines (`` d = `line 1 ``, ..., `` line n` ``): an odd
-        // number of backticks means it is still open, so take the next lines verbatim.
-        while joined.bytes().filter(|&b| b == b'`').count() % 2 == 1 && idx < lines.len() {
-            joined.push('\n');
-            joined.push_str(lines[idx]);
-            idx += 1;
+        // Join `+` continuations and multi-line raw string literals (`` d = `line 1\nline 2` ``),
+        // ignoring backticks that appear inside `"..."` or `'...'` literals.
+        loop {
+            if go_has_unclosed_raw_string(&joined) && idx < lines.len() {
+                joined.push('\n');
+                joined.push_str(lines[idx]);
+                idx += 1;
+            } else if joined.trim_end().ends_with('+') && idx < lines.len() {
+                joined.push(' ');
+                joined.push_str(lines[idx].trim());
+                idx += 1;
+            } else {
+                break;
+            }
         }
         let line = joined.as_str();
         let line = line
@@ -1460,6 +1581,44 @@ fn parse_go_string_consts(code: &str) -> BTreeMap<String, String> {
     consts
 }
 
+/// Returns `true` when `s` ends inside an unclosed Go raw string literal (`` `... ``),
+/// ignoring backticks that appear inside `"..."` or `'...'` literals.
+fn go_has_unclosed_raw_string(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_raw = false;
+    while i < bytes.len() {
+        if in_raw {
+            if bytes[i] == b'`' {
+                in_raw = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q && bytes[i] != b'\n' {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b'`' => {
+                in_raw = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    in_raw
+}
+
 /// Converts a static Go value expression into JSON: `&jsonschema.Schema{Type: ..., Properties:
 /// map[string]*jsonschema.Schema{...}}`, mcp-go `ToolInputSchema{...}` / `map[string]any{...}`
 /// literals, slices, strings, numbers, booleans, and single-argument wrappers (`jsonschema.Ptr(x)`).
@@ -1484,9 +1643,9 @@ fn go_literal_to_json(expr: &str, consts: &BTreeMap<String, String>) -> Option<V
     if let Some(brace) = e.find('{') {
         let prefix = e[..brace].trim();
         if !prefix.contains('(') && e.ends_with('}') {
-            let close = find_balanced(e, brace, b'{', b'}')?;
+            let close = find_balanced_go(e, brace, b'{', b'}')?;
             let body = &e[brace + 1..close];
-            let entries: Vec<&str> = split_top_level_args(body)
+            let entries: Vec<&str> = split_top_level_args_go(body)
                 .into_iter()
                 .filter(|x| !x.trim().is_empty())
                 .collect();
@@ -1525,7 +1684,7 @@ fn go_literal_to_json(expr: &str, consts: &BTreeMap<String, String>) -> Option<V
             let text = parse_go_string_expr(inner, consts)?;
             return serde_json::from_str(&text).ok();
         }
-        let args = split_top_level_args(inner);
+        let args = split_top_level_args_go(inner);
         if args.len() == 1 {
             return go_literal_to_json(args[0], consts);
         }
@@ -1562,7 +1721,7 @@ fn find_go_local_assignment<'a>(code: &'a str, before: usize, ident: &str) -> Op
         let line_end = code[start..].find('\n').map_or(code.len(), |n| start + n);
         return match code[start..line_end].find('{') {
             Some(rel) => {
-                let close = find_balanced(code, start + rel, b'{', b'}')?;
+                let close = find_balanced_go(code, start + rel, b'{', b'}')?;
                 Some(code[start..=close].trim())
             }
             None => Some(code[start..line_end].trim()),
@@ -1669,7 +1828,7 @@ fn parse_go_structs(code: &str) -> BTreeMap<String, Vec<GoField>> {
         if bytes.get(brace) != Some(&b'{') {
             continue;
         }
-        let Some(end) = find_balanced(code, brace, b'{', b'}') else {
+        let Some(end) = find_balanced_go(code, brace, b'{', b'}') else {
             break;
         };
         out.entry(name.to_string())
@@ -1933,7 +2092,7 @@ fn go_handler_after_literal(code: &str, literal_end: usize) -> Option<&str> {
 fn resolve_go_handler_input<'a>(code: &'a str, handler: &'a str) -> Option<&'a str> {
     let params = if handler.starts_with("func") {
         let open = handler.find('(')?;
-        let close = find_balanced(handler, open, b'(', b')')?;
+        let close = find_balanced_go(handler, open, b'(', b')')?;
         &handler[open + 1..close]
     } else {
         let ident = handler.rsplit('.').next()?.trim();
@@ -1942,7 +2101,7 @@ fn resolve_go_handler_input<'a>(code: &'a str, handler: &'a str) -> Option<&'a s
         }
         find_go_func_params(code, ident)?
     };
-    let last = split_top_level_args(params).pop()?.trim();
+    let last = split_top_level_args_go(params).pop()?.trim();
     let ty = last
         .split_once(char::is_whitespace)
         .map_or(last, |(_, t)| t.trim());
@@ -1961,7 +2120,7 @@ fn find_go_func_params<'a>(code: &'a str, name: &str) -> Option<&'a str> {
         let mut p = skip_ascii_ws(code, search_from);
         if bytes.get(p) == Some(&b'(') {
             // Method receiver.
-            p = skip_ascii_ws(code, find_balanced(code, p, b'(', b')')? + 1);
+            p = skip_ascii_ws(code, find_balanced_go(code, p, b'(', b')')? + 1);
         }
         let ident_len = code[p..]
             .bytes()
@@ -1972,13 +2131,13 @@ fn find_go_func_params<'a>(code: &'a str, name: &str) -> Option<&'a str> {
         }
         p += ident_len;
         if bytes.get(p) == Some(&b'[') {
-            p = find_balanced(code, p, b'[', b']')? + 1;
+            p = find_balanced_go(code, p, b'[', b']')? + 1;
         }
         p = skip_ascii_ws(code, p);
         if bytes.get(p) != Some(&b'(') {
             continue;
         }
-        let close = find_balanced(code, p, b'(', b')')?;
+        let close = find_balanced_go(code, p, b'(', b')')?;
         return Some(&code[p + 1..close]);
     }
     None
@@ -2123,6 +2282,21 @@ fn byte_to_location(file: &str, src: &str, byte_offset: usize) -> SourceLocation
 }
 
 fn find_balanced(src: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    find_balanced_impl(src, open_idx, open_ch, close_ch, false)
+}
+
+/// Like [`find_balanced`], but treats Go raw `` `...` `` literals as having no `\` escapes.
+fn find_balanced_go(src: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    find_balanced_impl(src, open_idx, open_ch, close_ch, true)
+}
+
+fn find_balanced_impl(
+    src: &str,
+    open_idx: usize,
+    open_ch: u8,
+    close_ch: u8,
+    raw_backticks: bool,
+) -> Option<usize> {
     let bytes = src.as_bytes();
     if bytes.get(open_idx).copied() != Some(open_ch) {
         return None;
@@ -2133,7 +2307,7 @@ fn find_balanced(src: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> Optio
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = in_quote {
-            if b == b'\\' {
+            if b == b'\\' && !(raw_backticks && q == b'`') {
                 i += 2;
                 continue;
             }
@@ -2162,6 +2336,15 @@ fn find_balanced(src: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> Optio
 }
 
 fn split_top_level_args(s: &str) -> Vec<&str> {
+    split_top_level_args_impl(s, false)
+}
+
+/// Like [`split_top_level_args`], but treats Go raw `` `...` `` literals as having no `\` escapes.
+fn split_top_level_args_go(s: &str) -> Vec<&str> {
+    split_top_level_args_impl(s, true)
+}
+
+fn split_top_level_args_impl(s: &str, raw_backticks: bool) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
     let mut depth_p = 0usize;
@@ -2174,7 +2357,7 @@ fn split_top_level_args(s: &str) -> Vec<&str> {
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = in_quote {
-            if b == b'\\' {
+            if b == b'\\' && !(raw_backticks && q == b'`') {
                 i += 2;
                 continue;
             }
@@ -2229,26 +2412,6 @@ fn parse_quoted_string(s: &str) -> Option<String> {
         } else {
             out.push(c);
         }
-    }
-    None
-}
-
-fn extract_kv_string(text: &str, key: &str) -> Option<String> {
-    let mut search = 0usize;
-    while let Some(rel) = text[search..].find(key) {
-        let pos = search + rel;
-        let prev_ok = pos == 0
-            || !text.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                && text.as_bytes()[pos - 1] != b'_';
-        if prev_ok {
-            let after = text[pos + key.len()..].trim_start();
-            if let Some(rhs) = after.strip_prefix('=') {
-                if let Some(val) = parse_quoted_string(rhs.trim_start()) {
-                    return Some(val);
-                }
-            }
-        }
-        search = pos + key.len();
     }
     None
 }
