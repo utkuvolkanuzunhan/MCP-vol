@@ -175,7 +175,7 @@ fn run_mcp_handshake_and_list(
         }
     });
     send_json_line(stdin, &init_req)?;
-    let init_resp = read_response_for_id(rx, 1, deadline)?;
+    let init_resp = read_response_for_id(stdin, rx, 1, deadline)?;
     if let Some(err) = init_resp.get("error") {
         return Err(format!("MCP initialize failed: {err}"));
     }
@@ -191,7 +191,7 @@ fn run_mcp_handshake_and_list(
     let all_tools = collect_tools_list_pages(|req| {
         send_json_line(stdin, req)?;
         let id = req["id"].as_u64().unwrap_or_default();
-        read_response_for_id(rx, id, deadline)
+        read_response_for_id(stdin, rx, id, deadline)
     })?;
 
     Ok(Catalog::new(all_tools))
@@ -211,12 +211,16 @@ fn send_json_line(writer: &mut impl Write, payload: &Value) -> Result<(), String
         .map_err(|e| format!("failed to flush child stdin: {e}"))
 }
 
+/// Waits for the response to `expected_id`, skipping log lines and notifications and answering
+/// server-to-client requests (`ping` gets `{}`, anything else "method not found", since the
+/// client declares no capabilities). Only the deadline bounds the wait.
 fn read_response_for_id(
+    stdin: &mut impl Write,
     rx: &Receiver<Result<Option<String>, String>>,
     expected_id: u64,
     deadline: Instant,
 ) -> Result<Value, String> {
-    for _ in 0..1000 {
+    loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(format!(
@@ -235,9 +239,25 @@ fn read_response_for_id(
                 };
                 // Server-to-client requests (`ping`, `roots/list`, ...) carry a `method` and
                 // use their own id space, so an id match alone does not make a response.
-                if val.get("method").is_none()
-                    && val.get("id").and_then(Value::as_u64) == Some(expected_id)
-                {
+                if let Some(method) = val.get("method").and_then(Value::as_str) {
+                    if let Some(id) = val.get("id").filter(|id| !id.is_null()) {
+                        let reply = if method == "ping" {
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": format!("Method not found: {method}")
+                                }
+                            })
+                        };
+                        send_json_line(stdin, &reply)?;
+                    }
+                    continue;
+                }
+                if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
                     return Ok(val);
                 }
             }
@@ -255,9 +275,6 @@ fn read_response_for_id(
             }
         }
     }
-    Err(format!(
-        "exceeded maximum skipped messages while waiting for JSON-RPC id {expected_id}"
-    ))
 }
 
 /// Splits a `--stdio` command line into program and arguments (no expansion, no globbing).
@@ -452,9 +469,51 @@ mod tests {
             tx.send(Ok(Some(format!("{line}\n")))).unwrap();
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        let resp = read_response_for_id(&rx, 1, deadline).unwrap();
+        let resp = read_response_for_id(&mut Vec::new(), &rx, 1, deadline).unwrap();
         assert!(resp.get("method").is_none());
         assert_eq!(resp["result"], json!({}));
+    }
+
+    #[test]
+    fn server_requests_are_answered_while_waiting() {
+        let (tx, rx) = mpsc::channel::<Result<Option<String>, String>>();
+        for line in [
+            r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"roots/list"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/message","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+        ] {
+            tx.send(Ok(Some(format!("{line}\n")))).unwrap();
+        }
+        let mut written = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        read_response_for_id(&mut written, &rx, 1, deadline).unwrap();
+        let replies: Vec<Value> = String::from_utf8(written)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            replies,
+            [
+                json!({"jsonrpc":"2.0","id":"p1","result":{}}),
+                json!({"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"Method not found: roots/list"}}),
+            ]
+        );
+    }
+
+    #[test]
+    fn many_log_lines_before_the_response_are_skipped_until_the_deadline() {
+        let (tx, rx) = mpsc::channel::<Result<Option<String>, String>>();
+        for i in 0..2500 {
+            tx.send(Ok(Some(format!("log line {i}\n")))).unwrap();
+        }
+        tx.send(Ok(Some(
+            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_string() + "\n",
+        )))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(read_response_for_id(&mut Vec::new(), &rx, 1, deadline).is_ok());
     }
 
     #[test]

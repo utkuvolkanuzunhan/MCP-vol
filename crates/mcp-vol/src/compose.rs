@@ -5,7 +5,9 @@ use serde_json::Value;
 
 use crate::auditor::{AuditConfig, Auditor};
 use crate::error::{Error, Result};
-use crate::model::{round2, AuditReport, Catalog, Tier, ToolSpec, SCHEMA_VERSION};
+use crate::model::{
+    md_code, md_text, round2, AuditReport, Catalog, Tier, ToolSpec, SCHEMA_VERSION,
+};
 
 /// Per-server token, cost, and quality attribution inside a composed multi-server agent stack.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -204,8 +206,8 @@ impl ComposeReport {
         out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|\n");
         for s in &self.servers {
             out.push_str(&format!(
-                "| `{}` | {} | ~{} | {:.1}% | ${:.2} | {:.2} | {} | {} |\n",
-                s.server,
+                "| {} | {} | ~{} | {:.1}% | ${:.2} | {:.2} | {} | {} |\n",
+                md_code(&s.server, true),
                 s.tool_count,
                 s.estimated_tokens,
                 s.token_share_pct,
@@ -226,8 +228,13 @@ impl ComposeReport {
                     "Semantic Overlap"
                 };
                 out.push_str(&format!(
-                    "| {} | `{}`::`{}` | `{}`::`{}` | `{:.2}` |\n",
-                    kind, c.server_a, c.tool_a, c.server_b, c.tool_b, c.similarity
+                    "| {} | {}::{} | {}::{} | `{:.2}` |\n",
+                    kind,
+                    md_code(&c.server_a, true),
+                    md_code(&c.tool_a, true),
+                    md_code(&c.server_b, true),
+                    md_code(&c.tool_b, true),
+                    c.similarity
                 ));
             }
         }
@@ -236,8 +243,12 @@ impl ComposeReport {
             out.push_str("\n#### On-Demand Tool Deferral Recommendations\n\n");
             for rec in &self.deferral_recommendations {
                 out.push_str(&format!(
-                    "- Defer `{}` ({} tools, saves ~{} tokens / ~${:.2} per 200-turn session): {}\n",
-                    rec.server, rec.tool_count, rec.tokens_saved, rec.session_usd_saved, rec.rationale
+                    "- Defer {} ({} tools, saves ~{} tokens / ~${:.2} per 200-turn session): {}\n",
+                    md_code(&rec.server, false),
+                    rec.tool_count,
+                    rec.tokens_saved,
+                    rec.session_usd_saved,
+                    md_text(&rec.rationale)
                 ));
             }
         }

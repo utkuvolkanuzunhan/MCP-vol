@@ -1,8 +1,8 @@
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mcp_vol::Catalog;
 use serde_json::{json, Value};
@@ -43,9 +43,10 @@ fn http_options() -> &'static HttpOptions {
 
 /// Parses and validates one `--header "Name: value"` argument.
 pub fn parse_header(raw: &str) -> Result<(String, String), String> {
+    // Never echo `raw`: a mistyped `--header` is often a pasted secret.
     let (name, value) = raw
         .split_once(':')
-        .ok_or_else(|| format!("invalid --header '{raw}': expected `Name: value`"))?;
+        .ok_or_else(|| "invalid --header argument: expected `Name: value`".to_string())?;
     let name = name.trim();
     let value = value.trim();
     let valid_name = !name.is_empty()
@@ -53,9 +54,10 @@ pub fn parse_header(raw: &str) -> Result<(String, String), String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
     if !valid_name {
-        return Err(format!(
-            "invalid --header name '{name}': use RFC 9110 token characters"
-        ));
+        return Err(
+            "invalid --header name: use RFC 9110 token characters (letters, digits, `-`)"
+                .to_string(),
+        );
     }
     if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
         return Err(format!(
@@ -140,6 +142,42 @@ fn parse_url(url: &str) -> Result<Endpoint<'_>, String> {
     })
 }
 
+/// `scheme://host:port` of an `http(s)://` URL (host lower-cased), used to tell servers apart.
+pub fn url_origin(url: &str) -> Result<String, String> {
+    let ep = parse_url(url)?;
+    let scheme = match ep.scheme {
+        Scheme::Http => "http",
+        Scheme::Https => "https",
+    };
+    Ok(format!(
+        "{scheme}://{}:{}",
+        ep.host.to_ascii_lowercase(),
+        ep.port
+    ))
+}
+
+/// Warning for user headers (API keys, tokens) sent unencrypted to a remote host.
+fn plain_http_header_warning(ep: &Endpoint<'_>, headers: &[(String, String)]) -> Option<String> {
+    if headers.is_empty() || ep.scheme != Scheme::Http || is_loopback_host(ep.host) {
+        return None;
+    }
+    let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
+    Some(format!(
+        "warning: sending request header(s) {} over plain http:// to non-loopback host '{}'; use https:// for remote servers",
+        names.join(", "),
+        ep.host
+    ))
+}
+
+/// A server-chosen `protocolVersion` is echoed in a request header, so it must be a plain
+/// token (`2025-06-18`), never something that could inject header lines.
+fn valid_protocol_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 64
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']');
     h.eq_ignore_ascii_case("localhost")
@@ -151,23 +189,19 @@ fn is_loopback_host(host: &str) -> bool {
 ///
 /// The default build speaks plain `http://` over `std::net::TcpStream` with zero HTTP/TLS crates;
 /// `https://` needs the opt-in `https` feature (rustls). Extra headers come from [`HttpOptions`].
+///
+/// `timeout` is one wall-clock deadline for the whole exchange (connects, handshake, every
+/// `tools/list` page), not a per-read idle timeout.
 pub fn fetch_catalog_over_http(url: &str, timeout: Duration) -> Result<Catalog, String> {
+    let deadline = Instant::now() + timeout;
     let endpoint = parse_url(url)?;
     if endpoint.scheme == Scheme::Https && !cfg!(feature = "https") {
         return Err(
             "`https://` needs the opt-in `https` feature: `cargo install mcp-vol-cli --features https` (or pipe JSON via `curl -sS <url> ... | mcp-vol check -`)".into(),
         );
     }
-    let options = http_options();
-    let sends_auth = options
-        .headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
-    if sends_auth && endpoint.scheme == Scheme::Http && !is_loopback_host(endpoint.host) {
-        eprintln!(
-            "warning: sending an Authorization header over plain http:// to non-loopback host '{}'; use https:// for remote servers",
-            endpoint.host
-        );
+    if let Some(warning) = plain_http_header_warning(&endpoint, &http_options().headers) {
+        eprintln!("{warning}");
     }
     let ep = &endpoint;
 
@@ -182,22 +216,29 @@ pub fn fetch_catalog_over_http(url: &str, timeout: Duration) -> Result<Catalog, 
             "clientInfo": { "name": "mcp-vol", "version": env!("CARGO_PKG_VERSION") }
         }
     });
-    let init_resp = http_post_json(ep, &init_body, None, timeout)?;
+    let init_resp = http_post_json(ep, &init_body, &Session::default(), deadline)?;
     if let Some(err) = init_resp.payload.get("error") {
         return Err(format!("MCP HTTP initialize error: {err}"));
     }
-    let session_id = init_resp.session_id.as_deref();
+    // Streamable HTTP: every request after `initialize` carries the negotiated version.
+    let session = Session {
+        id: init_resp.session_id,
+        protocol_version: init_resp.payload["result"]["protocolVersion"]
+            .as_str()
+            .filter(|v| valid_protocol_version(v))
+            .map(str::to_string),
+    };
 
     // 2) Best-effort `notifications/initialized` (some servers return 202/204 with empty body)
     let notif_body = json!({
         "jsonrpc": "2.0",
         "method": "notifications/initialized"
     });
-    let _ = http_post_json(ep, &notif_body, session_id, timeout);
+    let _ = http_post_json(ep, &notif_body, &session, deadline);
 
     // 3) MCP `tools/list`, following `nextCursor` across pages on the same session.
     let tools = collect_tools_list_pages(|req| {
-        http_post_json(ep, req, session_id, timeout).map(|r| r.payload)
+        http_post_json(ep, req, &session, deadline).map(|r| r.payload)
     })
     .map_err(|e| format!("MCP HTTP: {e}"))?;
 
@@ -209,11 +250,53 @@ struct HttpJsonResponse {
     session_id: Option<String>,
 }
 
+/// Per-connection state sent on every request after `initialize`.
+#[derive(Debug, Default)]
+struct Session {
+    id: Option<String>,
+    protocol_version: Option<String>,
+}
+
+fn timed_out(addr: &str) -> String {
+    format!("timed out waiting for the MCP HTTP server at {addr}")
+}
+
+/// Time left before `deadline`, or the timeout error.
+fn remaining(deadline: Instant, addr: &str) -> Result<Duration, String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(timed_out(addr))
+    } else {
+        Ok(left)
+    }
+}
+
+/// Resolves `addr` and connects within the deadline (`TcpStream::connect` alone can hang for
+/// minutes on an unreachable host).
+fn connect(addr: &str, deadline: Instant) -> Result<TcpStream, String> {
+    let targets: Vec<_> = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve MCP HTTP server address {addr}: {e}"))?
+        .collect();
+    let mut last_err = None;
+    for target in targets {
+        match TcpStream::connect_timeout(&target, remaining(deadline, addr)?) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(match last_err {
+        Some(e) if e.kind() == std::io::ErrorKind::TimedOut => timed_out(addr),
+        Some(e) => format!("failed to connect to MCP HTTP server at {addr}: {e}"),
+        None => format!("MCP HTTP server address {addr} resolved to nothing"),
+    })
+}
+
 fn http_post_json(
     ep: &Endpoint<'_>,
     body: &Value,
-    session_id: Option<&str>,
-    timeout: Duration,
+    session: &Session,
+    deadline: Instant,
 ) -> Result<HttpJsonResponse, String> {
     let addr = format!("{}:{}", ep.host, ep.port);
     let default_port = if ep.scheme == Scheme::Https { 443 } else { 80 };
@@ -230,10 +313,19 @@ fn http_post_json(
         ep.path,
         payload_bytes.len()
     );
-    if let Some(sid) = session_id {
+    if let Some(sid) = &session.id {
         req.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
     }
-    for (name, value) in &http_options().headers {
+    let user_headers = &http_options().headers;
+    if let Some(version) = &session.protocol_version {
+        let user_set = user_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("mcp-protocol-version"));
+        if !user_set {
+            req.push_str(&format!("MCP-Protocol-Version: {version}\r\n"));
+        }
+    }
+    for (name, value) in user_headers {
         req.push_str(&format!("{name}: {value}\r\n"));
     }
     req.push_str("\r\n");
@@ -241,14 +333,16 @@ fn http_post_json(
     let mut wire = req.into_bytes();
     wire.extend_from_slice(&payload_bytes);
 
-    let stream = TcpStream::connect(&addr)
-        .map_err(|e| format!("failed to connect to MCP HTTP server at {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-
+    let stream = connect(&addr, deadline)?;
+    let exchange = Exchange {
+        wire: &wire,
+        addr: &addr,
+        request_id: body.get("id"),
+        deadline,
+    };
     let raw = match ep.scheme {
-        Scheme::Http => plain_exchange(stream, &wire, &addr)?,
-        Scheme::Https => tls::exchange(stream, ep.host, &wire, &addr)?,
+        Scheme::Http => plain_exchange(stream, &exchange)?,
+        Scheme::Https => tls::exchange(stream, ep.host, &exchange)?,
     };
 
     // Split and de-chunk on raw bytes: a multi-byte UTF-8 character can straddle a chunk
@@ -320,18 +414,170 @@ fn http_post_json(
     })
 }
 
-fn plain_exchange(mut stream: TcpStream, wire: &[u8], addr: &str) -> Result<Vec<u8>, String> {
+/// One request/response round trip.
+struct Exchange<'a> {
+    wire: &'a [u8],
+    addr: &'a str,
+    /// JSON-RPC id of the request, used to spot the matching event in an SSE stream.
+    request_id: Option<&'a Value>,
+    deadline: Instant,
+}
+
+/// A byte stream whose socket read timeout can be moved as the deadline approaches.
+trait DeadlineRead: Read {
+    fn set_read_budget(&mut self, budget: Duration);
+}
+
+impl DeadlineRead for TcpStream {
+    fn set_read_budget(&mut self, budget: Duration) {
+        let _ = self.set_read_timeout(Some(budget));
+    }
+}
+
+fn plain_exchange(mut stream: TcpStream, ex: &Exchange<'_>) -> Result<Vec<u8>, String> {
+    let _ = stream.set_write_timeout(Some(remaining(ex.deadline, ex.addr)?));
     stream
-        .write_all(wire)
+        .write_all(ex.wire)
         .and_then(|_| stream.flush())
-        .map_err(|e| format!("failed to send HTTP request to {addr}: {e}"))?;
+        .map_err(|e| format!("failed to send HTTP request to {}: {e}", ex.addr))?;
+    read_response(&mut stream, ex, false)
+}
+
+/// How far a buffered HTTP response is.
+#[derive(Debug, PartialEq, Eq)]
+enum Progress {
+    /// Everything the framing promised (or the matching SSE event) has arrived.
+    Complete,
+    /// `Content-Length` or chunked framing says more bytes are due.
+    Short,
+    /// Unframed body or open SSE stream: only the server closing it ends it.
+    Open,
+}
+
+fn response_progress(raw: &[u8], request_id: Option<&Value>) -> Progress {
+    let Some((head, body)) = split_head_body(raw) else {
+        return Progress::Short;
+    };
+    let head = String::from_utf8_lossy(head);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status == 204 || status == 304 {
+        return Progress::Complete;
+    }
+    let mut content_length = None;
+    let mut chunked = false;
+    let mut sse = false;
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_ascii_lowercase();
+            match key.as_str() {
+                "content-length" => content_length = val.parse::<usize>().ok(),
+                "transfer-encoding" => chunked |= val.contains("chunked"),
+                "content-type" => sse |= val.contains("text/event-stream"),
+                _ => {}
+            }
+        }
+    }
+    let framed_done = if chunked {
+        chunked_body_complete(body)
+    } else {
+        content_length.map(|len| body.len() >= len)
+    };
+    if sse {
+        let text = if chunked {
+            String::from_utf8_lossy(&decode_chunked(body)).into_owned()
+        } else {
+            String::from_utf8_lossy(body).into_owned()
+        };
+        if framed_done == Some(true) || sse_has_response(&text, request_id) {
+            return Progress::Complete;
+        }
+        return Progress::Open;
+    }
+    match framed_done {
+        Some(true) => Progress::Complete,
+        Some(false) => Progress::Short,
+        None => Progress::Open,
+    }
+}
+
+/// `Some(true)` once a chunked body's last (`0`) chunk and its trailer end have arrived.
+fn chunked_body_complete(mut bytes: &[u8]) -> Option<bool> {
+    loop {
+        let Some(pos) = bytes.windows(2).position(|w| w == b"\r\n") else {
+            return Some(false);
+        };
+        let size_line = std::str::from_utf8(&bytes[..pos]).unwrap_or("");
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            // Not chunked framing after all: only the server closing ends it.
+            return None;
+        };
+        let rest = &bytes[pos + 2..];
+        if size == 0 {
+            // Optional trailer fields, then an empty line.
+            return Some(rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n"));
+        }
+        if rest.len() < size + 2 {
+            return Some(false);
+        }
+        bytes = &rest[size + 2..];
+    }
+}
+
+/// Reads until the response is complete, the server closes, or the deadline passes.
+fn read_response<R: DeadlineRead>(
+    stream: &mut R,
+    ex: &Exchange<'_>,
+    tls: bool,
+) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
-    (&mut stream)
-        .take(MAX_RESPONSE_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("failed to read HTTP response from {addr} (timeout/IO): {e}"))?;
-    check_response_size(&raw, addr)?;
-    Ok(raw)
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        stream.set_read_budget(remaining(ex.deadline, ex.addr)?);
+        match stream.read(&mut buf) {
+            Ok(0) => return Ok(raw),
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                check_response_size(&raw, ex.addr)?;
+                if response_progress(&raw, ex.request_id) == Progress::Complete {
+                    return Ok(raw);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(timed_out(ex.addr));
+            }
+            // Many HTTPS servers close without TLS `close_notify`. That is fine for an unframed
+            // body, but a body shorter than its framing promised was cut off.
+            Err(e) if tls && e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
+                return match response_progress(&raw, ex.request_id) {
+                    Progress::Short => Err(format!(
+                        "HTTPS response from {} was cut off before the declared body length",
+                        ex.addr
+                    )),
+                    _ => Ok(raw),
+                };
+            }
+            Err(e) => {
+                let what = if tls { "HTTPS" } else { "HTTP" };
+                return Err(format!(
+                    "failed to read {what} response from {} (TLS/IO): {e}",
+                    ex.addr
+                ));
+            }
+        }
+    }
 }
 
 /// Largest HTTP response body (headers included) accepted from an MCP server. Real
@@ -351,14 +597,22 @@ fn check_response_size(raw: &[u8], addr: &str) -> Result<(), String> {
 
 #[cfg(feature = "https")]
 mod tls {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpStream;
     use std::sync::Arc;
 
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, ServerName};
 
-    use super::http_options;
+    use super::{http_options, read_response, remaining, DeadlineRead, Exchange};
+
+    type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+    impl DeadlineRead for TlsStream {
+        fn set_read_budget(&mut self, budget: std::time::Duration) {
+            let _ = self.sock.set_read_timeout(Some(budget));
+        }
+    }
 
     fn client_config() -> Result<Arc<rustls::ClientConfig>, String> {
         let mut roots = rustls::RootCertStore {
@@ -393,9 +647,9 @@ mod tls {
     pub(super) fn exchange(
         stream: TcpStream,
         host: &str,
-        wire: &[u8],
-        addr: &str,
+        ex: &Exchange<'_>,
     ) -> Result<Vec<u8>, String> {
+        let addr = ex.addr;
         let sni = host
             .trim_start_matches('[')
             .trim_end_matches(']')
@@ -404,26 +658,15 @@ mod tls {
             .map_err(|e| format!("invalid TLS server name '{host}': {e}"))?;
         let conn = rustls::ClientConnection::new(client_config()?, server_name)
             .map_err(|e| format!("TLS setup failed for {addr}: {e}"))?;
-        let mut tls = rustls::StreamOwned::new(conn, stream);
-        tls.write_all(wire)
+        // The handshake reads and writes, so both timeouts follow the deadline.
+        let budget = remaining(ex.deadline, addr)?;
+        let _ = stream.set_read_timeout(Some(budget));
+        let _ = stream.set_write_timeout(Some(budget));
+        let mut tls: TlsStream = rustls::StreamOwned::new(conn, stream);
+        tls.write_all(ex.wire)
             .and_then(|_| tls.flush())
             .map_err(|e| format!("TLS handshake/send to {addr} failed: {e}"))?;
-        let mut raw = Vec::new();
-        let read = (&mut tls)
-            .take(super::MAX_RESPONSE_BYTES + 1)
-            .read_to_end(&mut raw);
-        match read {
-            Ok(_) => {}
-            // Many servers close `Connection: close` responses without TLS close_notify.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {}
-            Err(e) => {
-                return Err(format!(
-                    "failed to read HTTPS response from {addr} (TLS/timeout/IO): {e}"
-                ))
-            }
-        }
-        super::check_response_size(&raw, addr)?;
-        Ok(raw)
+        read_response(&mut tls, ex, true)
     }
 }
 
@@ -434,8 +677,7 @@ mod tls {
     pub(super) fn exchange(
         _stream: TcpStream,
         _host: &str,
-        _wire: &[u8],
-        _addr: &str,
+        _ex: &super::Exchange<'_>,
     ) -> Result<Vec<u8>, String> {
         Err("`https://` needs the opt-in `https` feature".into())
     }
@@ -479,6 +721,32 @@ fn decode_chunked(raw: &[u8]) -> Vec<u8> {
     } else {
         out
     }
+}
+
+/// `true` once an SSE event terminated by a blank line holds the JSON-RPC response to
+/// `request_id` (any response, when the request had no id).
+fn sse_has_response(sse: &str, request_id: Option<&Value>) -> bool {
+    let normalized = sse.replace("\r\n", "\n");
+    // Only events followed by a blank line are complete; drop the trailing partial one.
+    let Some(end) = normalized.rfind("\n\n") else {
+        return false;
+    };
+    normalized[..end].split("\n\n").any(|event| {
+        let data: Vec<&str> = event
+            .lines()
+            .filter_map(|l| l.strip_prefix("data:"))
+            .map(|v| v.strip_prefix(' ').unwrap_or(v))
+            .collect();
+        if data.is_empty() {
+            return false;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data.join("\n").trim()) else {
+            return false;
+        };
+        let is_response =
+            v.get("method").is_none() && (v.get("result").is_some() || v.get("error").is_some());
+        is_response && request_id.is_none_or(|id| v.get("id") == Some(id))
+    })
 }
 
 /// Picks the JSON-RPC response out of an SSE stream.
@@ -617,6 +885,71 @@ mod tests {
         assert!(parse_header("X-Evil: a\r\nHost: other").is_err());
         assert!(parse_header("Content-Length: 1").is_err());
         assert!(parse_header("mcp-session-id: forged").is_err());
+    }
+
+    #[test]
+    fn response_progress_follows_http_framing() {
+        let id = json!(2);
+        let p = |raw: &str| response_progress(raw.as_bytes(), Some(&id));
+        assert_eq!(p("HTTP/1.1 200 OK\r\nContent-Len"), Progress::Short);
+        assert_eq!(
+            p("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{\"a\":"),
+            Progress::Short
+        );
+        assert_eq!(
+            p("HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n{\"a\":1}"),
+            Progress::Complete
+        );
+        assert_eq!(p("HTTP/1.1 204 No Content\r\n\r\n"), Progress::Complete);
+        assert_eq!(p("HTTP/1.1 200 OK\r\n\r\n{\"a\":1}"), Progress::Open);
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n";
+        assert_eq!(p(chunked), Progress::Short);
+        assert_eq!(p(&format!("{chunked}0\r\n\r\n")), Progress::Complete);
+        // SSE: done at the matching response event, not at a notification or a partial event.
+        let sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        let note = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
+        let resp = "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}";
+        assert_eq!(p(&format!("{sse}{note}")), Progress::Open);
+        assert_eq!(p(&format!("{sse}{note}{resp}")), Progress::Open);
+        assert_eq!(
+            p(&format!("{sse}{note}{resp}\n\n: ping\n")),
+            Progress::Complete
+        );
+        let other = "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n\n";
+        assert_eq!(p(&format!("{sse}{other}")), Progress::Open);
+    }
+
+    #[test]
+    fn warns_about_any_custom_header_over_remote_plain_http() {
+        let headers = vec![("X-Api-Key".to_string(), "k".to_string())];
+        let remote = parse_url("http://mcp.example.com/mcp").unwrap();
+        let warning = plain_http_header_warning(&remote, &headers).unwrap();
+        assert!(warning.contains("X-Api-Key") && !warning.contains(": k"));
+        let local = parse_url("http://127.0.0.1:3000/mcp").unwrap();
+        assert!(plain_http_header_warning(&local, &headers).is_none());
+        let tls = parse_url("https://mcp.example.com/mcp").unwrap();
+        assert!(plain_http_header_warning(&tls, &headers).is_none());
+        assert!(plain_http_header_warning(&remote, &[]).is_none());
+    }
+
+    #[test]
+    fn only_token_like_protocol_versions_are_echoed() {
+        assert!(valid_protocol_version("2025-06-18"));
+        assert!(!valid_protocol_version("2025\r\nX-Evil: 1"));
+        assert!(!valid_protocol_version(""));
+    }
+
+    #[test]
+    fn origins_ignore_path_and_host_case() {
+        assert_eq!(
+            url_origin("http://LOCALHOST:3000/a").unwrap(),
+            url_origin("http://localhost:3000/b?x=1").unwrap()
+        );
+        assert_ne!(
+            url_origin("http://localhost:3000/").unwrap(),
+            url_origin("http://localhost:3001/").unwrap()
+        );
+        assert_eq!(url_origin("https://h/").unwrap(), "https://h:443");
     }
 
     #[test]

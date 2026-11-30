@@ -40,7 +40,8 @@ impl AuditReport {
                 });
                 if let Some(loc) = &f.source_location {
                     location["physicalLocation"] = json!({
-                        "artifactLocation": { "uri": loc.file },
+                        // SARIF URIs always use `/`, also for paths scanned on Windows.
+                        "artifactLocation": { "uri": loc.file.replace('\\', "/") },
                         "region": {
                             "startLine": loc.line.max(1),
                             "startColumn": loc.column.max(1)

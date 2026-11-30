@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::model::{round4, Catalog, SCHEMA_VERSION};
+use crate::model::{md_code, md_text, round4, Catalog, SCHEMA_VERSION};
 use crate::ranker::{RankedTool, Ranker};
 
 /// A single query-to-tool expectation test case.
@@ -168,8 +168,10 @@ impl EvalReport {
             );
             for c in &self.confusion_matrix {
                 out.push_str(&format!(
-                    "| `{}` | `{}` | {} |\n",
-                    c.expected, c.predicted, c.count
+                    "| {} | {} | {} |\n",
+                    md_code(&c.expected, true),
+                    md_code(&c.predicted, true),
+                    c.count
                 ));
             }
         }
@@ -177,11 +179,11 @@ impl EvalReport {
             out.push_str("\n#### Failed Queries\n\n| Case | Query | Expected | Top-1 | Expected Rank |\n|---|---|---|---|---:|\n");
             for f in &self.failures {
                 out.push_str(&format!(
-                    "| `{}` | {} | `{}` | `{}` | {} |\n",
-                    f.case_id,
-                    f.query.replace('|', "\\|"),
-                    f.expected_tool,
-                    f.predicted_top1.as_deref().unwrap_or("<none>"),
+                    "| {} | {} | {} | {} | {} |\n",
+                    md_code(&f.case_id, true),
+                    md_text(&f.query),
+                    md_code(&f.expected_tool, true),
+                    md_code(f.predicted_top1.as_deref().unwrap_or("<none>"), true),
                     f.expected_rank
                         .map(|r| format!("#{r}"))
                         .unwrap_or_else(|| "missed".into())

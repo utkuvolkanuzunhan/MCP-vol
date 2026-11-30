@@ -780,21 +780,21 @@ impl RepairPlan {
         ));
         for (idx, item) in self.items.iter().enumerate() {
             out.push_str(&format!(
-                "### {}. `{}` — Score {:.2}/5.00 (Tier {}, ~{} tokens)\n",
+                "### {}. {} — Score {:.2}/5.00 (Tier {}, ~{} tokens)\n",
                 idx + 1,
-                item.tool,
+                md_code(&item.tool, false),
                 item.current_score,
                 item.tier,
                 item.estimated_tokens
             ));
             for f in &item.findings {
                 out.push_str(&format!(
-                    "- **[{} {}]** (`{}`): {}\n  - **Fix:** {}\n",
+                    "- **[{} {}]** ({}): {}\n  - **Fix:** {}\n",
                     f.severity.as_str().to_uppercase(),
                     f.code,
-                    f.json_pointer,
-                    f.message,
-                    f.fix_hint
+                    md_code(&f.json_pointer, false),
+                    md_text(&f.message),
+                    md_text(&f.fix_hint)
                 ));
             }
             out.push('\n');
@@ -981,19 +981,22 @@ impl AuditReport {
             out.push_str("\n#### Findings\n\n| Severity | Code | Tool | Issue | Fix Hint |\n|---|---|---|---|---|\n");
             for f in self.findings.iter().take(50) {
                 let mut target = match &f.related_tool {
-                    Some(rel) => format!("`{}` ↔ `{}`", f.tool, rel),
-                    None => format!("`{}`", f.tool),
+                    Some(rel) => format!("{} ↔ {}", md_code(&f.tool, true), md_code(rel, true)),
+                    None => md_code(&f.tool, true),
                 };
                 if let Some(loc) = &f.source_location {
-                    target.push_str(&format!(" (`{}:{}`)", loc.file, loc.line));
+                    target.push_str(&format!(
+                        " ({})",
+                        md_code(&format!("{}:{}", loc.file, loc.line), true)
+                    ));
                 }
                 out.push_str(&format!(
                     "| `{}` | `{}` | {} | {} | {} |\n",
                     f.severity.as_str().to_uppercase(),
                     f.code,
                     target,
-                    f.message.replace('|', "\\|"),
-                    f.fix_hint.replace('|', "\\|")
+                    md_text(&f.message),
+                    md_text(&f.fix_hint)
                 ));
             }
             if self.findings.len() > 50 {
@@ -1098,6 +1101,50 @@ impl AuditDiff {
             cache,
         ));
         out
+    }
+}
+
+/// Makes untrusted text (tool names, descriptions, queries) safe inside a Markdown line or
+/// GFM table cell: no line breaks, no cell splits, no raw HTML, no images or links.
+pub(crate) fn md_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev = '\0';
+    for ch in text.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '|' => out.push_str("\\|"),
+            '<' => out.push_str("&lt;"),
+            '[' if prev == '!' => out.push_str("\\["),
+            '(' if prev == ']' => out.push_str("\\("),
+            c => out.push(c),
+        }
+        prev = ch;
+    }
+    out
+}
+
+/// Renders untrusted text as one Markdown code span. The fence is longer than any backtick run
+/// in `text`, so a backtick cannot close it early. `in_table` escapes `|`, which GFM treats as
+/// a cell separator even inside code spans.
+pub(crate) fn md_code(text: &str, in_table: bool) -> String {
+    let mut body: String = text
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    if in_table {
+        body = body.replace('|', "\\|");
+    }
+    let mut longest = 0;
+    let mut run = 0;
+    for c in body.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest + 1);
+    if body.starts_with('`') || body.ends_with('`') {
+        format!("{fence} {body} {fence}")
+    } else {
+        format!("{fence}{body}{fence}")
     }
 }
 
