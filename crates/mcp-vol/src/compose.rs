@@ -493,8 +493,16 @@ pub struct McpServerLaunch {
 
 /// Parses standard client MCP configuration JSON (`{"mcpServers": {...}}` or `{"servers": {...}}`)
 /// into sorted [`McpServerLaunch`] descriptors.
+///
+/// Only `command` + `args` (stdio) and `url` (HTTP) are read. Per-server `env`, `cwd`, and
+/// `headers` are **not** applied: a launched server inherits the caller's environment, so export
+/// any variables (API keys) it needs before running. Servers marked `"disabled": true` are
+/// skipped, since the client would not mount them either.
+///
+/// `stdio_command` is quoted so that the CLI's POSIX-style splitter recovers every argument
+/// exactly, including empty strings, quotes, and Windows paths with backslashes.
 pub fn parse_mcp_client_config(json: &str) -> Result<Vec<McpServerLaunch>> {
-    let root: Value = serde_json::from_str(json)?;
+    let root: Value = serde_json::from_str(crate::model::strip_bom(json))?;
     let map = root
         .get("mcpServers")
         .or_else(|| root.get("servers"))
@@ -510,6 +518,9 @@ pub fn parse_mcp_client_config(json: &str) -> Result<Vec<McpServerLaunch>> {
         let Some(obj) = cfg.as_object() else {
             continue;
         };
+        if obj.get("disabled").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
         let url = obj.get("url").and_then(Value::as_str).map(str::to_string);
         let stdio_command = obj.get("command").and_then(Value::as_str).map(|cmd| {
             let mut parts = vec![quote_if_needed(cmd)];
@@ -551,9 +562,15 @@ fn sanitize_prefix(server_name: &str) -> String {
     }
 }
 
+/// POSIX single-quotes `arg` when it is empty or contains whitespace, quotes, or backslashes,
+/// so a POSIX-style splitter returns it byte for byte (`'` itself becomes `'\''`).
 fn quote_if_needed(arg: &str) -> String {
-    if arg.contains(char::is_whitespace) {
-        format!("\"{}\"", arg.replace('"', "\\\""))
+    let needs_quotes = arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+    if needs_quotes {
+        format!("'{}'", arg.replace('\'', r"'\''"))
     } else {
         arg.to_string()
     }

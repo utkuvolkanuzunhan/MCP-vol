@@ -107,7 +107,10 @@ fn parse_url(url: &str) -> Result<Endpoint<'_>, String> {
             "invalid `--http` URL '{url}': expected `http(s)://<host>[:<port>]/<path>`"
         ));
     };
-    let (authority, path) = match rest.find('/') {
+    // Drop any `#fragment`: it is client-side only and must not be sent.
+    let rest = rest.split('#').next().unwrap_or(rest);
+    // `http://host?x=1` has an empty path: `path` is then `?x=1`, sent as `/?x=1`.
+    let (authority, path) = match rest.find(['/', '?']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
@@ -221,8 +224,9 @@ fn http_post_json(
     };
 
     let payload_bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    let slash = if ep.path.starts_with('?') { "/" } else { "" };
     let mut req = format!(
-        "POST {} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "POST {slash}{} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
         ep.path,
         payload_bytes.len()
     );
@@ -247,11 +251,11 @@ fn http_post_json(
         Scheme::Https => tls::exchange(stream, ep.host, &wire, &addr)?,
     };
 
-    let raw_str = String::from_utf8_lossy(&raw);
-    let (headers_part, body_part) = raw_str
-        .split_once("\r\n\r\n")
-        .or_else(|| raw_str.split_once("\n\n"))
+    // Split and de-chunk on raw bytes: a multi-byte UTF-8 character can straddle a chunk
+    // boundary, so decoding to text first would corrupt the body.
+    let (head_bytes, body_bytes) = split_head_body(&raw)
         .ok_or_else(|| "malformed HTTP response (missing header/body separator)".to_string())?;
+    let headers_part = String::from_utf8_lossy(head_bytes);
 
     let status_line = headers_part.lines().next().unwrap_or("");
     let status_code = status_line
@@ -259,12 +263,6 @@ fn http_post_json(
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    if !(200..300).contains(&status_code) {
-        return Err(format!(
-            "MCP HTTP server returned HTTP {status_code}: {}",
-            body_part.chars().take(240).collect::<String>()
-        ));
-    }
 
     let mut resp_session_id = None;
     let mut is_chunked = false;
@@ -286,10 +284,17 @@ fn http_post_json(
     }
 
     let decoded_body = if is_chunked {
-        decode_chunked(body_part)
+        String::from_utf8_lossy(&decode_chunked(body_bytes)).into_owned()
     } else {
-        body_part.to_string()
+        String::from_utf8_lossy(body_bytes).into_owned()
     };
+
+    if !(200..300).contains(&status_code) {
+        return Err(format!(
+            "MCP HTTP server returned HTTP {status_code}: {}",
+            decoded_body.trim().chars().take(240).collect::<String>()
+        ));
+    }
 
     let trimmed = decoded_body.trim();
     if trimmed.is_empty() {
@@ -300,7 +305,7 @@ fn http_post_json(
     }
 
     let json_text = if is_sse || trimmed.starts_with("event:") || trimmed.starts_with("data:") {
-        extract_last_sse_json(trimmed)
+        extract_sse_response(trimmed, body.get("id"))
             .ok_or_else(|| "SSE stream contained no JSON `data:` payload".to_string())?
     } else {
         trimmed.to_string()
@@ -436,9 +441,20 @@ mod tls {
     }
 }
 
-fn decode_chunked(raw: &str) -> String {
+fn split_head_body(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((&raw[..pos], &raw[pos + 4..]));
+    }
+    raw.windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|pos| (&raw[..pos], &raw[pos + 2..]))
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body. A body that is not valid chunked
+/// framing is returned unchanged so the JSON parser reports the real problem.
+fn decode_chunked(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut bytes = raw.as_bytes();
+    let mut bytes = raw;
     while let Some(pos) = bytes.windows(2).position(|w| w == b"\r\n") {
         let size_line = std::str::from_utf8(&bytes[..pos]).unwrap_or("");
         let after = &bytes[pos + 2..];
@@ -446,34 +462,68 @@ fn decode_chunked(raw: &str) -> String {
         let Ok(size) = usize::from_str_radix(size_hex, 16) else {
             break;
         };
-        if size == 0 || after.len() < size {
+        if size == 0 {
             break;
         }
-        out.extend_from_slice(&after[..size]);
-        let mut rest = &after[size..];
+        // A truncated last chunk keeps what arrived; the JSON parser then names the problem.
+        let take = size.min(after.len());
+        out.extend_from_slice(&after[..take]);
+        let mut rest = &after[take..];
         if rest.starts_with(b"\r\n") {
             rest = &rest[2..];
         }
         bytes = rest;
     }
     if out.is_empty() {
-        raw.to_string()
+        raw.to_vec()
     } else {
-        String::from_utf8_lossy(&out).into_owned()
+        out
     }
 }
 
-fn extract_last_sse_json(sse: &str) -> Option<String> {
-    let mut last = None;
-    for line in sse.lines() {
-        if let Some(data) = line.strip_prefix("data:") {
-            let trimmed = data.trim();
-            if trimmed.starts_with('{') {
-                last = Some(trimmed.to_string());
+/// Picks the JSON-RPC response out of an SSE stream.
+///
+/// Per the SSE spec, the `data:` lines of one event are joined with `\n`; events end at a
+/// blank line. A Streamable HTTP server may send notifications or its own requests on the same
+/// stream before or after the response, so the event whose `id` matches `request_id` (and that
+/// has no `method`) wins; without such an event the last JSON object is used.
+fn extract_sse_response(sse: &str, request_id: Option<&Value>) -> Option<String> {
+    let mut events = Vec::new();
+    let mut data: Option<String> = None;
+    for line in sse.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            if let Some(d) = data.take() {
+                events.push(d);
+            }
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("data:") {
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            match &mut data {
+                Some(d) => {
+                    d.push('\n');
+                    d.push_str(value);
+                }
+                None => data = Some(value.to_string()),
             }
         }
     }
-    last
+    let objects: Vec<(String, Value)> = events
+        .into_iter()
+        .filter_map(|e| {
+            let v = serde_json::from_str::<Value>(e.trim()).ok()?;
+            v.is_object().then(|| (e.trim().to_string(), v))
+        })
+        .collect();
+    if let Some(id) = request_id {
+        if let Some((text, _)) = objects
+            .iter()
+            .find(|(_, v)| v.get("method").is_none() && v.get("id") == Some(id))
+        {
+            return Some(text.clone());
+        }
+    }
+    objects.last().map(|(text, _)| text.clone())
 }
 
 #[cfg(test)]
@@ -496,6 +546,64 @@ mod tests {
         assert_eq!((ep.host, ep.port), ("[::1]", 80));
         assert!(parse_url("ftp://x/").is_err());
         assert!(parse_url("https://user:pw@x/").is_err());
+    }
+
+    #[test]
+    fn url_query_and_fragment_do_not_leak_into_the_host() {
+        let ep = parse_url("http://localhost:3000?token=abc#frag").unwrap();
+        assert_eq!(
+            (ep.host, ep.port, ep.path),
+            ("localhost", 3000, "?token=abc")
+        );
+        let ep = parse_url("http://localhost/mcp?x=1#y").unwrap();
+        assert_eq!(ep.path, "/mcp?x=1");
+    }
+
+    #[test]
+    fn chunked_bodies_split_inside_a_utf8_character_decode_cleanly() {
+        let text = "{\"d\":\"Çalışma ✓\"}".as_bytes();
+        // Cut inside the 2-byte `Ç` and the 3-byte `✓`.
+        let cuts = [7, 21];
+        let mut wire = Vec::new();
+        let mut start = 0;
+        for end in cuts.into_iter().chain([text.len()]) {
+            wire.extend_from_slice(format!("{:x}\r\n", end - start).as_bytes());
+            wire.extend_from_slice(&text[start..end]);
+            wire.extend_from_slice(b"\r\n");
+            start = end;
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        assert_eq!(decode_chunked(&wire), text);
+        // Not chunked framing at all: passed through untouched.
+        assert_eq!(decode_chunked(b"{\"a\":1}"), b"{\"a\":1}");
+    }
+
+    #[test]
+    fn sse_joins_multiline_data_and_picks_the_matching_response() {
+        let stream =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n\
+            : keep-alive comment\n\
+            data: {\"jsonrpc\":\"2.0\",\"id\":2,\n\
+            data:  \"result\":{\"tools\":[]}}\n\n\
+            data: {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n\n\
+            data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n";
+        let picked = extract_sse_response(stream, Some(&json!(2))).unwrap();
+        let v: Value = serde_json::from_str(&picked).unwrap();
+        assert_eq!(v["result"]["tools"], json!([]));
+        // Without a request id the last JSON object wins (notification-only streams).
+        let last = extract_sse_response(stream, None).unwrap();
+        assert!(last.contains("notifications/message"));
+        assert!(extract_sse_response("event: x\n\n", None).is_none());
+    }
+
+    #[test]
+    fn splits_head_and_body_on_bytes() {
+        let raw = b"HTTP/1.1 200 OK\r\nA: b\r\n\r\n{\"x\":1}";
+        let (head, body) = split_head_body(raw).unwrap();
+        assert_eq!(head, b"HTTP/1.1 200 OK\r\nA: b");
+        assert_eq!(body, b"{\"x\":1}");
+        assert_eq!(split_head_body(b"HTTP/1.1 204\n\n").unwrap().1, b"");
+        assert!(split_head_body(b"garbage").is_none());
     }
 
     #[test]

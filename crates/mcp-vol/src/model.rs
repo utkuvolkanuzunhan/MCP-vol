@@ -336,21 +336,43 @@ impl Catalog {
     /// - JSON-RPC 2.0 `tools/list` response (`{"jsonrpc":"2.0","result":{"tools":[...]}}`)
     /// - MCP `ListToolsResult` object (`{"tools":[...]}`)
     /// - Raw JSON array of tool definitions (`[...]`)
+    ///
+    /// A leading UTF-8 byte order mark (written by some Windows editors and PowerShell) is
+    /// ignored. Errors name the offending tool by index and name.
     pub fn from_mcp_json(json: &str) -> Result<Self> {
-        let value: Value = serde_json::from_str(json)?;
+        let value: Value = serde_json::from_str(strip_bom(json))?;
         let tools_val = if value.is_array() {
             value
         } else if let Some(tools) = value.get("tools") {
             tools.clone()
         } else if let Some(tools) = value.get("result").and_then(|r| r.get("tools")) {
             tools.clone()
+        } else if let Some(err) = value.get("error") {
+            return Err(Error::InvalidCatalogFormat(format!(
+                "the input is a JSON-RPC error response, not a tool list: {err}"
+            )));
         } else {
             return Err(Error::InvalidCatalogFormat(
                 "expected a JSON array of tools, an object with a `tools` array, or a JSON-RPC `result.tools` envelope".to_string(),
             ));
         };
 
-        let tools: Vec<ToolSpec> = serde_json::from_value(tools_val)?;
+        let Value::Array(items) = tools_val else {
+            return Err(Error::InvalidCatalogFormat(format!(
+                "`tools` must be an array, found {}",
+                json_type_name(&tools_val)
+            )));
+        };
+        let mut tools = Vec::with_capacity(items.len());
+        for (idx, item) in items.into_iter().enumerate() {
+            let label = match item.get("name").and_then(Value::as_str) {
+                Some(name) => format!("tool #{idx} (`{name}`)"),
+                None => format!("tool #{idx}"),
+            };
+            let tool = serde_json::from_value::<ToolSpec>(item)
+                .map_err(|e| Error::InvalidCatalogFormat(format!("{label}: {e}")))?;
+            tools.push(tool);
+        }
         Ok(Self { tools })
     }
 
@@ -1087,4 +1109,20 @@ pub(crate) fn round2(v: f32) -> f32 {
 /// Rounds a floating-point metric to 4 decimal places for similarity and ranking scores.
 pub(crate) fn round4(v: f32) -> f32 {
     (v * 10_000.0).round() / 10_000.0
+}
+
+/// Drops a leading UTF-8 byte order mark, which `serde_json` rejects.
+pub(crate) fn strip_bom(json: &str) -> &str {
+    json.strip_prefix('\u{feff}').unwrap_or(json)
+}
+
+fn json_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
