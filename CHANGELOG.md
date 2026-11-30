@@ -7,28 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-- `mcp-vol check` and `mcp-vol badge` exit 2 (`NO_TOOLS_FOUND`) on an empty catalog instead of scoring it 5.00/A; `check --allow-empty` keeps the old behavior. `badge --scan` on a directory without tools no longer prints an A badge.
-- Similarity thresholds (`--collision-threshold`, and the three `*_threshold` keys in `.mcp-vol.json`) must be between 0.0 and 1.0; other values exit 2 instead of silently disabling a rule.
-- `compose` refuses `--header` / `--bearer-token-env` when the stack has HTTP servers on more than one origin, so a token for one server is never sent to another.
-
-### Fixed
-- `diff --fail-on-regression` no longer reports a regression when one of several undocumented parameters gets documented (VOL009/VOL010/VOL011 pointers moved to the next parameter). A newly affected parameter still counts.
-- Tools sharing one name each keep a fingerprint (`name`, `name#2`), so `diff` sees changes to either copy.
-- Markdown output (`check`, `plan`, `compose`, `eval`, `compare-rankers`) escapes tool, server and case names: a name with a newline, `|`, backticks or `![...](...)` can no longer break the table or embed a remote image in a PR comment.
-- SARIF `artifactLocation.uri` always uses `/`.
-- `.mcp-vol.json`: unknown keys (e.g. `disable_rules`) and `disabled_rules` codes that match no rule (e.g. `vol013`) print a warning with the likely intended spelling instead of being ignored silently.
-- `--http`: `--timeout-secs` is one wall-clock deadline for the whole exchange, including connecting. Responses finish as soon as `Content-Length`, chunked framing or the matching SSE event is complete, so servers that keep the connection or the SSE stream open no longer hang or time out. A truncated HTTPS body is reported instead of parsed.
-- `--http` sends `MCP-Protocol-Version` with the negotiated version after `initialize`, as Streamable HTTP requires.
-- `--header` errors never echo the argument (it is often a pasted secret), and the plain `http://` warning covers every custom header, not only `Authorization`.
-- `--stdio` answers server `ping` requests (and rejects other server requests with "method not found") instead of leaving them unanswered, and no longer gives up after 1000 log lines; only the deadline bounds the wait. A timeout on `npx` / `uvx` / `pipx` / `bunx` suggests `--timeout-secs 60` for the first download.
-- Playground: the shared-link `m` value is compared, not inserted into a CSS selector.
-
 ## [0.2.0] - 2026-11-30
 
 ### Upgrading from 0.1
 - `mcp-vol patch` / `suggest_patches` paths now address tools by array index (`/tools/3/...`), not by name. Use each patch's `tool` field if you read tool names out of paths.
-- `mcp-vol scan` exits 2 (`NO_TOOLS_FOUND`) when it finds no tools; pass `--allow-empty` for the old behavior.
+- `mcp-vol scan`, `check` and `badge` exit 2 (`NO_TOOLS_FOUND`) when there are no tools; pass `--allow-empty` to `scan` or `check` for the old behavior.
+- Similarity thresholds outside 0.0–1.0 and `compose` auth headers for multi-origin HTTP stacks are now rejected (exit 2) instead of being accepted silently.
 - Minimum Rust: the CLI needs 1.85 and the `rmcp` feature needs 1.88; the library alone still builds on 1.82.
 - GitHub Action users: change `uses: utkuvolkanuzunhan/MCP-vol@v0.1.0` to `@v0.2.0`.
 
@@ -62,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SourceLanguage` is now `#[non_exhaustive]` so future scanner languages are not breaking changes.
 - `--stdio` and `--http` share one pagination loop (`pagination.rs`). A repeated cursor, a non-string `nextCursor`, or more than 100 pages now fails with an actionable error instead of silently auditing a truncated catalog.
 - CI now checks the documented minimum Rust versions (library 1.82, CLI 1.85, `rmcp` feature 1.88) and runs the test suite and stdio self-audit on Windows and macOS, matching the platforms release binaries ship for.
+- `mcp-vol check` and `mcp-vol badge` exit 2 (`NO_TOOLS_FOUND`) on an empty catalog instead of scoring it 5.00/A; `check --allow-empty` keeps the old behavior. `badge --scan` on a directory without tools no longer prints an A badge.
+- Similarity thresholds (`--collision-threshold`, and the three `*_threshold` keys in `.mcp-vol.json`) must be between 0.0 and 1.0; other values exit 2 instead of silently disabling a rule.
+- `compose` refuses `--header` / `--bearer-token-env` when the stack has HTTP servers on more than one origin, so a token for one server is never sent to another.
 
 ### Fixed
 - **`fix --write` keeps your formatting:** only the changed values are spliced into the file, so a one-hint fix is a one-line diff. Before, the whole file was re-serialized with every object's keys sorted alphabetically. The write is now atomic (temp file + rename, permissions kept), a file with nothing to fix is left byte-for-byte untouched, and a UTF-8 byte order mark and compact layout survive.
@@ -114,6 +101,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Python scanner:** a `@app.tool()` line inside a docstring or other string is no longer a tool, and `@agent.tool` on a non-MCP receiver (bound here to a constructor other than `FastMCP`/`MCPServer`/`Server`, or in a `pydantic_ai` file without an MCP import) is skipped.
 - **Go scanner:** multi-line raw string constants (`` const d = `...` `` across lines) are read, and a description that is set but not statically readable is `unresolved` instead of missing.
 - **CI runs the Action itself** (`uses: ./`) on `ubuntu-22.04`, `ubuntu-latest`, `macos-latest`, and `windows-latest` against the latest release, so archive-layout and glibc problems are caught before users see them.
+- `diff --fail-on-regression` no longer reports a regression when one of several undocumented parameters gets documented (VOL009/VOL010/VOL011 pointers moved to the next parameter). A newly affected parameter still counts.
+- Tools sharing one name each keep a fingerprint (`name`, `name#2`), so `diff` sees changes to either copy.
+- Markdown output (`check`, `plan`, `compose`, `eval`, `compare-rankers`) escapes tool, server and case names: a name with a newline, `|`, backticks or `![...](...)` can no longer break the table or embed a remote image in a PR comment.
+- SARIF `artifactLocation.uri` always uses `/`.
+- `.mcp-vol.json`: unknown keys (e.g. `disable_rules`) and `disabled_rules` codes that match no rule (e.g. `vol013`) print a warning with the likely intended spelling instead of being ignored silently.
+- `--http`: `--timeout-secs` is one wall-clock deadline for the whole exchange, including connecting. Responses finish as soon as `Content-Length`, chunked framing or the matching SSE event is complete, so servers that keep the connection or the SSE stream open no longer hang or time out. A truncated HTTPS body is reported instead of parsed.
+- `--http` sends `MCP-Protocol-Version` with the negotiated version after `initialize`, as Streamable HTTP requires.
+- `--header` errors never echo the argument (it is often a pasted secret), and the plain `http://` warning covers every custom header, not only `Authorization`.
+- `--stdio` answers server `ping` requests (and rejects other server requests with "method not found") instead of leaving them unanswered, and no longer gives up after 1000 log lines; only the deadline bounds the wait. A timeout on `npx` / `uvx` / `pipx` / `bunx` suggests `--timeout-secs 60` for the first download.
+- Playground: the shared-link `m` value is compared, not inserted into a CSS selector.
 
 ### Known limitations
 - TypeScript/Python values built at runtime (a call into an unscanned package, a loop) stay unknown: they are listed in `unresolved` and not reported. Use `mcp-vol check --stdio` for a full audit of such servers.
