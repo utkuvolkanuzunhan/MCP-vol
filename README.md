@@ -138,7 +138,7 @@ mcp-vol check --http http://127.0.0.1:8080/mcp --compact
 
 # Audit a multi-server agent stack (from files, stdio/HTTP, or claude_desktop_config.json / .mcp.json)
 mcp-vol compose --server github=github.json --server gitlab=gitlab.json --fail-on-duplicates --format markdown
-mcp-vol compose --mcp-config ~/.cursor/mcp.json --format text
+mcp-vol compose --mcp-config ~/.cursor/mcp.json --format text  # uses command/args/url; export each server's env vars first
 
 # Auto-apply deterministic mechanical RFC 6902 fixes (VOL006/007/016/017/018/020/021)
 mcp-vol fix examples/sample_tools.json --min-confidence medium --compact

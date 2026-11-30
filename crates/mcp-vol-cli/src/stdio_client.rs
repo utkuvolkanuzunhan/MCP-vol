@@ -24,7 +24,7 @@ pub fn fetch_catalog_over_stdio(command_line: &str, timeout: Duration) -> Result
         .split_first()
         .ok_or_else(|| "empty --stdio command".to_string())?;
 
-    let mut child = Command::new(program)
+    let mut child = Command::new(resolve_program(program))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -46,16 +46,18 @@ pub fn fetch_catalog_over_stdio(command_line: &str, timeout: Duration) -> Result
     let (tx, rx) = mpsc::channel::<Result<Option<String>, String>>();
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
+        let mut line = Vec::new();
         loop {
             line.clear();
-            match reader.read_line(&mut line) {
+            // Byte-oriented: a non-UTF-8 log line on stdout must be skipped, not abort the run.
+            match reader.read_until(b'\n', &mut line) {
                 Ok(0) => {
                     let _ = tx.send(Ok(None));
                     break;
                 }
                 Ok(_) => {
-                    if tx.send(Ok(Some(line.clone()))).is_err() {
+                    let text = String::from_utf8_lossy(&line).into_owned();
+                    if tx.send(Ok(Some(text))).is_err() {
                         break;
                     }
                 }
@@ -111,6 +113,46 @@ pub fn fetch_catalog_over_stdio(command_line: &str, timeout: Duration) -> Result
             format!("{msg}\nserver stderr:\n{stderr_text}")
         }
     })
+}
+
+/// On Windows, `Command` only appends `.exe` when searching `PATH`, so the usual
+/// `npx` / `uvx` launchers (`npx.cmd`) are not found. Resolve a bare program name to the first
+/// `PATH` entry with a `PATHEXT` extension; everywhere else (and for paths) use it as given.
+fn resolve_program(program: &str) -> std::ffi::OsString {
+    if cfg!(windows) {
+        if let (Some(path), Some(pathext)) = (std::env::var_os("PATH"), std::env::var_os("PATHEXT"))
+        {
+            let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
+            let exts = pathext.to_string_lossy().into_owned();
+            if let Some(found) = find_windows_launcher(program, &dirs, &exts, |p| p.is_file()) {
+                return found.into_os_string();
+            }
+        }
+    }
+    program.into()
+}
+
+/// Pure lookup behind [`resolve_program`], kept platform-independent so it is unit-tested.
+fn find_windows_launcher(
+    program: &str,
+    dirs: &[std::path::PathBuf],
+    pathext: &str,
+    is_file: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    let bare =
+        !program.contains(['/', '\\', ':']) && std::path::Path::new(program).extension().is_none();
+    if !bare {
+        return None;
+    }
+    for dir in dirs {
+        for ext in pathext.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+            let candidate = dir.join(format!("{program}{}", ext.to_ascii_lowercase()));
+            if is_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn run_mcp_handshake_and_list(
@@ -191,7 +233,11 @@ fn read_response_for_id(
                     // Skip stray non-JSON log lines emitted on stdout by noisy servers.
                     continue;
                 };
-                if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                // Server-to-client requests (`ping`, `roots/list`, ...) carry a `method` and
+                // use their own id space, so an id match alone does not make a response.
+                if val.get("method").is_none()
+                    && val.get("id").and_then(Value::as_u64) == Some(expected_id)
+                {
                     return Ok(val);
                 }
             }
@@ -214,45 +260,69 @@ fn read_response_for_id(
     ))
 }
 
-/// Minimal POSIX-like command line splitter supporting single and double quotes.
+/// POSIX-style command line splitter (no expansion, no globbing).
+///
+/// - Outside quotes, `\` escapes the next character and whitespace separates words.
+/// - Inside `'...'` every character is literal.
+/// - Inside `"..."` a backslash only escapes `"`, `\`, `$`, and `` ` ``, as in `sh`, so
+///   `"C:\Users\me\server.js"` keeps its backslashes.
+/// - Quoted empty strings (`''`, `""`) are kept as empty arguments.
 pub fn split_command_line(input: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escape = false;
+    // True once the current word has started, even if it is still empty (`''`).
+    let mut in_word = false;
+    let mut chars = input.chars().peekable();
 
-    for ch in input.chars() {
-        if escape {
-            current.push(ch);
-            escape = false;
-            continue;
-        }
-        if ch == '\\' && !in_single {
-            escape = true;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            continue;
-        }
-        if ch.is_whitespace() && !in_single && !in_double {
-            if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => current.push(c),
+                        None => return Err("unclosed quote in --stdio command".to_string()),
+                    }
+                }
             }
-            continue;
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.peek() {
+                            Some(&next @ ('"' | '\\' | '$' | '`')) => {
+                                current.push(next);
+                                chars.next();
+                            }
+                            _ => current.push('\\'),
+                        },
+                        Some(c) => current.push(c),
+                        None => return Err("unclosed quote in --stdio command".to_string()),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                match chars.next() {
+                    Some(next) => current.push(next),
+                    None => current.push('\\'),
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    tokens.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                current.push(c);
+            }
         }
-        current.push(ch);
     }
-
-    if in_single || in_double {
-        return Err("unclosed quote in --stdio command".to_string());
-    }
-    if !current.is_empty() {
+    if in_word {
         tokens.push(current);
     }
     Ok(tokens)
@@ -277,6 +347,86 @@ mod tests {
                 "a b"
             ]
         );
+    }
+
+    #[test]
+    fn splitter_follows_posix_quoting() {
+        let split = |s: &str| split_command_line(s).unwrap();
+        // Backslashes are literal inside double quotes unless they escape `"`, `\`, `$`, `` ` ``.
+        assert_eq!(
+            split(r#"node "C:\Users\me\server.js" --name "say \"hi\"""#),
+            ["node", r"C:\Users\me\server.js", "--name", r#"say "hi""#]
+        );
+        // Quoted empty arguments survive; adjacent quoted parts join into one word.
+        assert_eq!(
+            split("srv '' --x=\"\" a'b'\"c\""),
+            ["srv", "", "--x=", "abc"]
+        );
+        assert_eq!(split(r"a\ b 'it'\''s'"), ["a b", "it's"]);
+        assert!(split_command_line("srv 'open").is_err());
+        assert!(split("   ").is_empty());
+    }
+
+    #[test]
+    fn mcp_client_config_commands_round_trip_through_the_splitter() {
+        let args = [
+            "",
+            "plain",
+            "with space",
+            r"C:\Program Files\srv\index.js",
+            r"C:\srv\index.js",
+            "it's",
+            r#"say "hi""#,
+            "tab\there",
+            r"trailing\",
+            "--opt=$HOME",
+        ];
+        let cfg = json!({ "mcpServers": { "s": { "command": "node", "args": args } } });
+        let launches = mcp_vol::parse_mcp_client_config(&cfg.to_string()).unwrap();
+        let cmd = launches[0].stdio_command.as_deref().unwrap();
+        let parts = split_command_line(cmd).unwrap();
+        assert_eq!(parts[0], "node");
+        assert_eq!(&parts[1..], &args[..]);
+    }
+
+    #[test]
+    fn windows_launcher_lookup_finds_cmd_shims_only_for_bare_names() {
+        let dirs = [
+            std::path::PathBuf::from("/bin"),
+            std::path::PathBuf::from("/nodejs"),
+        ];
+        let exists = |p: &std::path::Path| p == std::path::Path::new("/nodejs/npx.cmd");
+        assert_eq!(
+            find_windows_launcher("npx", &dirs, ".COM;.EXE;.BAT;.CMD", exists),
+            Some(std::path::PathBuf::from("/nodejs/npx.cmd"))
+        );
+        assert_eq!(
+            find_windows_launcher("npx.cmd", &dirs, ".CMD", exists),
+            None
+        );
+        assert_eq!(
+            find_windows_launcher(r"C:\x\npx", &dirs, ".CMD", exists),
+            None
+        );
+        assert_eq!(
+            find_windows_launcher("node", &dirs, ".EXE;.CMD", exists),
+            None
+        );
+    }
+
+    #[test]
+    fn server_requests_with_a_colliding_id_are_not_taken_as_responses() {
+        let (tx, rx) = mpsc::channel::<Result<Option<String>, String>>();
+        for line in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+        ] {
+            tx.send(Ok(Some(format!("{line}\n")))).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let resp = read_response_for_id(&rx, 1, deadline).unwrap();
+        assert!(resp.get("method").is_none());
+        assert_eq!(resp["result"], json!({}));
     }
 
     #[test]

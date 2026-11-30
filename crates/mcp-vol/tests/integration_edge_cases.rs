@@ -1254,3 +1254,58 @@ fn patch_sets_apply_with_a_standard_rfc6902_applier_and_match_apply_patches() {
         "expected real patch coverage, got {total_ops} ops"
     );
 }
+
+#[test]
+fn patches_skip_tools_whose_name_is_ambiguous() {
+    // Two tools share a name (a VOL005 finding): a name-keyed finding cannot say which one it
+    // means, so no index-addressed patch may silently land on the first.
+    let raw = r#"{"tools":[
+        {"name":"delete_index","description":"Deletes the search index permanently.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":true}},
+        {"name":"delete_index","description":"Deletes the local cache index from disk.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
+        {"name":"get_time","description":"Returns the current UTC time as an ISO 8601 string.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":true}}
+    ]}"#;
+    let catalog = Catalog::from_mcp_json(raw).unwrap();
+    let report = Auditor::default().audit(&catalog);
+    assert!(report.findings.iter().any(|f| f.tool == "delete_index"));
+    let patches = mcp_vol::suggest_patches(&catalog, &report);
+    assert!(patches.patches.iter().all(|p| p.tool != "delete_index"));
+    // The unambiguous tool is still patched, by its own index.
+    assert!(patches
+        .patches
+        .iter()
+        .filter(|p| p.tool == "get_time")
+        .flat_map(|p| &p.operations)
+        .all(|op| op.path.starts_with("/tools/2/")));
+}
+
+#[test]
+fn catalog_errors_name_the_offending_tool_and_accept_a_bom() {
+    let err = Catalog::from_mcp_json(r#"{"tools":[{"name":"ok"},{"description":"no name"}]}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("tool #1"), "{err}");
+    let err = Catalog::from_mcp_json(r#"{"tools":"nope"}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("must be an array"), "{err}");
+    let err = Catalog::from_mcp_json(
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("JSON-RPC error response"), "{err}");
+    let bom = "\u{feff}[{\"name\":\"get_time\",\"inputSchema\":{\"type\":\"object\"}}]";
+    assert_eq!(Catalog::from_mcp_json(bom).unwrap().len(), 1);
+    assert!(EvalSuite::from_json(
+        "\u{feff}[{\"id\":\"a\",\"query\":\"q\",\"expected_tool\":\"t\"}]"
+    )
+    .is_ok());
+}
+
+#[test]
+fn mcp_client_config_skips_disabled_servers() {
+    let cfg = r#"{"mcpServers":{"on":{"command":"srv"},"off":{"command":"srv2","disabled":true}}}"#;
+    let launches = mcp_vol::parse_mcp_client_config(cfg).unwrap();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].name, "on");
+}

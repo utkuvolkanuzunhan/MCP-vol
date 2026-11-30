@@ -97,7 +97,15 @@ pub fn suggest_patches(catalog: &Catalog, report: &AuditReport) -> PatchSet {
     ];
 
     for finding in &report.findings {
-        let Some(tool_idx) = catalog.tools().iter().position(|t| t.name == finding.tool) else {
+        // Findings name their tool; when several tools share that name (itself a VOL005
+        // finding) the target is ambiguous, so no index-addressed patch is emitted for it.
+        let mut same_name = catalog
+            .tools()
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.name == finding.tool)
+            .map(|(i, _)| i);
+        let (Some(tool_idx), None) = (same_name.next(), same_name.next()) else {
             continue;
         };
         let tool = &catalog.tools()[tool_idx];
