@@ -7,20 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- **`fix --write` keeps your formatting:** only the changed values are spliced into the file, so a one-hint fix is a one-line diff. Before, the whole file was re-serialized with every object's keys sorted alphabetically. The write is now atomic (temp file + rename, permissions kept), a file with nothing to fix is left byte-for-byte untouched, and a UTF-8 byte order mark and compact layout survive.
-- **`--http` chunked responses with non-ASCII text:** chunked bodies were decoded after a lossy UTF-8 conversion, so a multi-byte character split across chunks shifted every later chunk and broke the JSON. De-chunking now runs on raw bytes.
-- **`--http` SSE responses:** multi-line `data:` fields are joined as the SSE spec says, and the event whose JSON-RPC `id` matches the request is used instead of simply the last one, so a trailing notification or server request no longer hides the `tools/list` result. A URL with a query but no path (`http://host:3000?x=1`) or a `#fragment` no longer ends up in the host.
-- **`--stdio` robustness:** a non-UTF-8 log line on the server's stdout is skipped instead of aborting the run, and a server-to-client request (`ping`, `roots/list`) that reuses the id of a pending request is no longer taken as its response.
-- **`--stdio` on Windows:** `npx`, `uvx`, and other `.cmd` launchers are found on `PATH` (Rust's `Command` only appends `.exe`).
-- **Command splitting:** `--stdio` and `compose --mcp-config` now follow POSIX quoting: backslashes inside double quotes stay literal unless they escape `"`, `\`, `$`, or `` ` `` (so `"C:\path\server.js"` works), and quoted empty arguments are kept. `--mcp-config` args with backslashes, quotes, or empty strings reach the server unchanged.
-- **`compose --mcp-config`:** a server that fails to start is named in the error, with a hint that per-server `env`, `cwd`, and `headers` are not applied (servers inherit the caller's environment). Servers marked `"disabled": true` are skipped, as the client would.
-- **Patches for duplicate tool names:** when two tools share a name, no patch is emitted for that name, because a name-keyed finding cannot say which tool it means; before, both tools' fixes landed on the first.
-- **Clearer input errors:** catalog errors name the offending tool by index and name (for example tool #3 `search`), a non-array `tools` and a saved JSON-RPC error response get their own message, and a leading UTF-8 BOM is accepted in catalogs, eval suites, MCP client configs, and `.mcp-vol.json`.
-
-### Added
-- **Fuzz-style robustness tests (`crates/mcp-vol/tests/robustness_fuzz.rs`):** every scanner fixture (now including Rust and Go) is truncated and mutated and fed to all four source scanners, and random tool catalogs go through audit, patch, apply, explain, eval, and compose; no input may panic. `MCP_VOL_FUZZ_SCALE` / `MCP_VOL_FUZZ_SEED` run longer local campaigns.
-
 ## [0.2.0] - 2026-11-30
 
 ### Upgrading from 0.1
@@ -47,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Project docs:** README terminal demo (`docs/demo/demo.tape`, rendered with VHS), a 1280×640 social preview image (`docs/assets/`), `CODE_OF_CONDUCT.md`, and a rewritten `CONTRIBUTING.md` (setup, repository layout, how to report false positives) and `SECURITY.md` (supported versions, HTTPS/auth threat model).
 - **npm and PyPI distribution (`npx mcp-vol`, `uvx mcp-vol`, `pipx run mcp-vol`):** the release workflow now repackages the exact prebuilt binaries as an `mcp-vol` npm launcher with five `mcp-vol-<os>-<cpu>` platform packages (`optionalDependencies`, no postinstall script, npm provenance) and as `py3-none-<platform>` binary wheels published with PyPI trusted publishing. Packaging lives in `packaging/build_packages.py` (standard library only, reproducible wheels) with tests run in CI. `server.json` lists the npm and PyPI packages for the MCP Registry.
 - **Linux arm64 and static Linux binaries:** releases add `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` archives that run on any distro (glibc or musl); `action.yml` uses the arm64 build on `Linux-aarch64` runners.
+- **Fuzz-style robustness tests (`crates/mcp-vol/tests/robustness_fuzz.rs`):** every scanner fixture (now including Rust and Go) is truncated and mutated and fed to all four source scanners, and random tool catalogs go through audit, patch, apply, explain, eval, and compose; no input may panic. `MCP_VOL_FUZZ_SCALE` / `MCP_VOL_FUZZ_SEED` run longer local campaigns.
 
 ### Changed
 - **Patches are now real RFC 6902:** `suggest_patches` / `mcp-vol patch` / `suggest_tool_patches` address tools by array index (`/tools/3/annotations/readOnlyHint`) instead of by name, use `add` where the member may not exist yet, create `inputSchema.properties` before adding `limit`, and add hints one by one when `annotations` already exists (so `title` survives). A test applies every patch set for the sample and all 16 benchmark catalogs with a strict standalone RFC 6902 applier and checks the result equals `apply_patches`. Paths apply to the catalog in `ListToolsResult` shape (`{"tools": [...]}`); consumers that parsed tool names out of patch paths should use the patch's `tool` field.
@@ -56,6 +43,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--stdio` and `--http` share one pagination loop (`pagination.rs`). A repeated cursor, a non-string `nextCursor`, or more than 100 pages now fails with an actionable error instead of silently auditing a truncated catalog.
 
 ### Fixed
+- **`fix --write` keeps your formatting:** only the changed values are spliced into the file, so a one-hint fix is a one-line diff. Before, the whole file was re-serialized with every object's keys sorted alphabetically. The write is now atomic (temp file + rename, permissions kept), a file with nothing to fix is left byte-for-byte untouched, and a UTF-8 byte order mark and compact layout survive.
+- **`--http` chunked responses with non-ASCII text:** chunked bodies were decoded after a lossy UTF-8 conversion, so a multi-byte character split across chunks shifted every later chunk and broke the JSON. De-chunking now runs on raw bytes.
+- **`--http` SSE responses:** multi-line `data:` fields are joined as the SSE spec says, and the event whose JSON-RPC `id` matches the request is used instead of simply the last one, so a trailing notification or server request no longer hides the `tools/list` result. A URL with a query but no path (`http://host:3000?x=1`) or a `#fragment` no longer ends up in the host.
+- **`--stdio` robustness:** a non-UTF-8 log line on the server's stdout is skipped instead of aborting the run, and a server-to-client request (`ping`, `roots/list`) that reuses the id of a pending request is no longer taken as its response.
+- **`--stdio` on Windows:** `npx`, `uvx`, and other `.cmd` launchers are found on `PATH` (Rust's `Command` only appends `.exe`).
+- **Command splitting:** `--stdio` and `compose --mcp-config` now follow POSIX quoting: backslashes inside double quotes stay literal unless they escape `"`, `\`, `$`, or `` ` `` (so `"C:\path\server.js"` works), and quoted empty arguments are kept. `--mcp-config` args with backslashes, quotes, or empty strings reach the server unchanged.
+- **`compose --mcp-config`:** a server that fails to start is named in the error, with a hint that per-server `env`, `cwd`, and `headers` are not applied (servers inherit the caller's environment). Servers marked `"disabled": true` are skipped, as the client would.
+- **Patches for duplicate tool names:** when two tools share a name, no patch is emitted for that name, because a name-keyed finding cannot say which tool it means; before, both tools' fixes landed on the first.
+- **Clearer input errors:** catalog errors name the offending tool by index and name (for example tool #3 `search`), a non-array `tools` and a saved JSON-RPC error response get their own message, and a leading UTF-8 BOM is accepted in catalogs, eval suites, MCP client configs, and `.mcp-vol.json`.
 - **TypeScript scanner rewritten as a small static evaluator** (`source_scan/js.rs`). It masks comments and regex literals, then follows `const` bindings and one-expression helpers in the same file and across scanned files (`z.enum(SEARCH_TYPES)` imported from `./searchType.js`, `lenientOptionalNumber().describe(...)`), evaluates templates, `+` joins, ternaries and `[...].join()`, and reads tool config by key. False positives fixed:
   - `VOL009`: the `annotations` object's `readOnlyHint`/... were read as parameters when `inputSchema` was an identifier (Exa `agent_run`).
   - `VOL001`: a description built by a function call (`buildAgentRunDescription(...)`) was reported as missing.
