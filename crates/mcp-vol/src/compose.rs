@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -275,7 +273,6 @@ pub fn compose_catalogs(servers: &[(String, Catalog)], config: &AuditConfig) -> 
 
     let mut merged_tools: Vec<ToolSpec> = Vec::new();
     let mut namespaced_tools: Vec<ToolSpec> = Vec::new();
-    let mut tool_to_servers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut raw_shares: Vec<(String, usize, usize, f32, usize, usize)> = Vec::new();
 
     for (srv_name, cat) in servers {
@@ -291,13 +288,7 @@ pub fn compose_catalogs(servers: &[(String, Catalog)], config: &AuditConfig) -> 
             standalone.summary.warning_count,
         ));
 
-        for tool in tagged.tools() {
-            tool_to_servers
-                .entry(tool.name.clone())
-                .or_default()
-                .push(srv_name.clone());
-            merged_tools.push(tool.clone());
-        }
+        merged_tools.extend(tagged.tools().iter().cloned());
 
         let prefix = sanitize_prefix(srv_name);
         let prefixed = tagged.with_namespace_prefix(&prefix);
@@ -305,7 +296,7 @@ pub fn compose_catalogs(servers: &[(String, Catalog)], config: &AuditConfig) -> 
     }
 
     let combined_catalog = Catalog::new(merged_tools);
-    let combined_audit = auditor.audit(&combined_catalog);
+    let (combined_audit, indexed_collisions) = auditor.audit_with_collisions(&combined_catalog);
 
     let namespaced_catalog = Catalog::new(namespaced_tools);
     let namespaced_audit = auditor.audit(&namespaced_catalog);
@@ -350,81 +341,84 @@ pub fn compose_catalogs(servers: &[(String, Catalog)], config: &AuditConfig) -> 
             .then_with(|| a.server.cmp(&b.server))
     });
 
-    // Build explicit cross-server collisions (exact duplicates + semantic overlaps across distinct servers).
+    // Build explicit cross-server collisions (exact duplicates + semantic overlaps across distinct
+    // servers) directly from indexed tool pairs so duplicate names cannot fabricate overlaps.
+    let combined_tools = combined_catalog.tools();
     let mut cross_server_collisions: Vec<CrossServerCollision> = Vec::new();
-    for (tool_name, owners) in &tool_to_servers {
-        if owners.len() < 2 {
+    for col in &indexed_collisions {
+        let Some(ta) = combined_tools.get(col.idx_a) else {
+            continue;
+        };
+        let Some(tb) = combined_tools.get(col.idx_b) else {
+            continue;
+        };
+        let Some(sa) = ta.source_server.as_deref() else {
+            continue;
+        };
+        let Some(sb) = tb.source_server.as_deref() else {
+            continue;
+        };
+        if sa == sb {
             continue;
         }
-        for i in 0..owners.len() {
-            for j in (i + 1)..owners.len() {
-                if owners[i] == owners[j] {
-                    continue;
-                }
-                let (sa, sb) = if owners[i] <= owners[j] {
-                    (&owners[i], &owners[j])
-                } else {
-                    (&owners[j], &owners[i])
-                };
-                cross_server_collisions.push(CrossServerCollision {
-                    server_a: sa.clone(),
-                    tool_a: tool_name.clone(),
-                    server_b: sb.clone(),
-                    tool_b: tool_name.clone(),
-                    exact_name_duplicate: true,
-                    similarity: 1.0,
-                    fix_hint: format!(
-                        "Namespace both servers before exposing to an agent: `{}{}` and `{}{}`.",
-                        sanitize_prefix(sa),
-                        tool_name,
-                        sanitize_prefix(sb),
-                        tool_name
-                    ),
-                });
-            }
-        }
-    }
-
-    for pair in &combined_audit.collisions {
-        if pair.tool_a == pair.tool_b || pair.score < config.sibling_disambiguation_threshold {
+        let is_exact_dup = ta.name == tb.name;
+        if !is_exact_dup && col.pair.score < config.sibling_disambiguation_threshold {
             continue;
         }
-        let owners_a = tool_to_servers.get(&pair.tool_a);
-        let owners_b = tool_to_servers.get(&pair.tool_b);
-        if let (Some(oa), Some(ob)) = (owners_a, owners_b) {
-            for sa in oa {
-                for sb in ob {
-                    if sa != sb {
-                        cross_server_collisions.push(CrossServerCollision {
-                            server_a: sa.clone(),
-                            tool_a: pair.tool_a.clone(),
-                            server_b: sb.clone(),
-                            tool_b: pair.tool_b.clone(),
-                            exact_name_duplicate: false,
-                            similarity: pair.score,
-                            fix_hint: format!(
-                                "Clarify domain boundaries between `{sa}::{}` and `{sb}::{}` or namespace tools per server.",
-                                pair.tool_a, pair.tool_b
-                            ),
-                        });
-                    }
-                }
-            }
-        }
+        let (server_a, tool_a, server_b, tool_b) = if is_exact_dup && sa > sb {
+            (sb, tb.name.as_str(), sa, ta.name.as_str())
+        } else {
+            (sa, ta.name.as_str(), sb, tb.name.as_str())
+        };
+        let fix_hint = if is_exact_dup {
+            format!(
+                "Namespace both servers before exposing to an agent: `{}{}` and `{}{}`.",
+                sanitize_prefix(server_a),
+                tool_a,
+                sanitize_prefix(server_b),
+                tool_b
+            )
+        } else {
+            format!(
+                "Clarify domain boundaries between `{server_a}::{tool_a}` and `{server_b}::{tool_b}` or namespace tools per server."
+            )
+        };
+        cross_server_collisions.push(CrossServerCollision {
+            server_a: server_a.to_string(),
+            tool_a: tool_a.to_string(),
+            server_b: server_b.to_string(),
+            tool_b: tool_b.to_string(),
+            exact_name_duplicate: is_exact_dup,
+            similarity: if is_exact_dup { 1.0 } else { col.pair.score },
+            fix_hint,
+        });
     }
 
+    // Group identical (server_a, tool_a, server_b, tool_b) pairs together with highest similarity
+    // first so `dedup_by` drops all duplicate copies cleanly.
     cross_server_collisions.sort_by(|a, b| {
         b.exact_name_duplicate
             .cmp(&a.exact_name_duplicate)
-            .then_with(|| b.similarity.total_cmp(&a.similarity))
             .then_with(|| a.server_a.cmp(&b.server_a))
             .then_with(|| a.tool_a.cmp(&b.tool_a))
+            .then_with(|| a.server_b.cmp(&b.server_b))
+            .then_with(|| a.tool_b.cmp(&b.tool_b))
+            .then_with(|| b.similarity.total_cmp(&a.similarity))
     });
     cross_server_collisions.dedup_by(|a, b| {
         a.server_a == b.server_a
             && a.tool_a == b.tool_a
             && a.server_b == b.server_b
             && a.tool_b == b.tool_b
+    });
+    cross_server_collisions.sort_by(|a, b| {
+        b.exact_name_duplicate
+            .cmp(&a.exact_name_duplicate)
+            .then_with(|| b.similarity.total_cmp(&a.similarity))
+            .then_with(|| a.server_a.cmp(&b.server_a))
+            .then_with(|| a.tool_a.cmp(&b.tool_a))
+            .then_with(|| a.server_b.cmp(&b.server_b))
+            .then_with(|| a.tool_b.cmp(&b.tool_b))
     });
 
     let cross_server_exact_duplicates = cross_server_collisions

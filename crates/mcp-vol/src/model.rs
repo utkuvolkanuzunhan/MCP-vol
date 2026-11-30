@@ -821,6 +821,10 @@ pub struct AuditReport {
     /// Stable per-tool fingerprints for prompt-cache drift detection in [`AuditDiff`].
     #[serde(default)]
     pub tool_fingerprints: BTreeMap<String, String>,
+    /// Ordered tool fingerprint keys (`name`, `name#2`, ...) as declared in the catalog,
+    /// used by [`crate::diff_reports`] to detect prompt-cache-busting reorderings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_order: Vec<String>,
 }
 
 impl AuditReport {
@@ -1036,7 +1040,10 @@ pub struct AuditDiff {
     pub removed_tools: Vec<String>,
     /// Tools whose serialized schema or description changed since baseline.
     pub modified_tools: Vec<String>,
-    /// `true` if any tool was added, removed, or modified (invalidating LLM prompt cache).
+    /// Tools whose relative position changed since baseline (invalidating LLM prompt cache).
+    #[serde(default)]
+    pub reordered_tools: Vec<String>,
+    /// `true` if any tool was added, removed, modified, or reordered (invalidating LLM prompt cache).
     pub cache_busting_change: bool,
     /// `true` if score dropped, error count increased, or new errors appeared.
     pub regressed: bool,
@@ -1061,7 +1068,7 @@ impl AuditDiff {
             self.warning_delta,
         ));
         out.push_str(&format!(
-            "prompt cache impact: {} (added: {}, removed: {}, modified: {})\n",
+            "prompt cache impact: {} (added: {}, removed: {}, modified: {}, reordered: {})\n",
             if self.cache_busting_change {
                 "CACHE INVALIDATED"
             } else {
@@ -1070,6 +1077,7 @@ impl AuditDiff {
             self.added_tools.len(),
             self.removed_tools.len(),
             self.modified_tools.len(),
+            self.reordered_tools.len(),
         ));
         out.push_str(&format!(
             "findings: +{} new, -{} resolved\n",
@@ -1105,15 +1113,29 @@ impl AuditDiff {
 }
 
 /// Makes untrusted text (tool names, descriptions, queries) safe inside a Markdown line or
-/// GFM table cell: no line breaks, no cell splits, no raw HTML, no images or links.
+/// GFM table cell: no line breaks, no cell splits, no raw HTML, no images, links, or `@` mentions.
 pub(crate) fn md_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev = '\0';
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             '\r' | '\n' => out.push(' '),
             '|' => out.push_str("\\|"),
             '<' => out.push_str("&lt;"),
+            '@' => out.push_str("&#64;"),
+            ':' if chars.peek() == Some(&'/') => {
+                let mut rest = chars.clone();
+                rest.next();
+                if rest.peek() == Some(&'/') {
+                    chars.next();
+                    chars.next();
+                    out.push_str(":&#47;&#47;");
+                    prev = '/';
+                    continue;
+                }
+                out.push(':');
+            }
             '[' if prev == '!' => out.push_str("\\["),
             '(' if prev == ']' => out.push_str("\\("),
             c => out.push(c),
@@ -1171,5 +1193,23 @@ fn json_type_name(v: &Value) -> &'static str {
         Value::String(_) => "a string",
         Value::Array(_) => "an array",
         Value::Object(_) => "an object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d5_md_text_escapes_mentions_and_urls_without_touching_md_code() {
+        assert_eq!(
+            md_text("@octocat see https://x.y"),
+            "&#64;octocat see https:&#47;&#47;x.y"
+        );
+        assert_eq!(md_text("ratio a:/b stays"), "ratio a:/b stays");
+        assert_eq!(
+            md_code("@octocat https://x.y", false),
+            "`@octocat https://x.y`"
+        );
     }
 }

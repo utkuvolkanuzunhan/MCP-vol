@@ -452,6 +452,54 @@ pub fn apply_patches(
     let fixed_catalog = Catalog::new(tools);
     let after = auditor.audit(&fixed_catalog);
 
+    // Whole-catalog safety check: if applying the batch raised error count or lowered the
+    // overall score (for instance, two medium `VOL018` limit patches pushing similar siblings
+    // over `collision_threshold`), replay greedily and skip any patch that worsens the audit.
+    let (fixed_catalog, after) = if after.summary.error_count > before.summary.error_count
+        || after.summary.overall_score < before.summary.overall_score
+    {
+        let mut safe_tools = catalog.tools().to_vec();
+        let mut safe_report = before.clone();
+        applied_patch_count = 0;
+        skipped_patch_count = 0;
+        applied_codes_set.clear();
+
+        for patch in &patch_set.patches {
+            if patch.confidence < min_confidence {
+                skipped_patch_count += 1;
+                continue;
+            }
+            let Some(tool_idx) = patch_tool_index(patch) else {
+                skipped_patch_count += 1;
+                continue;
+            };
+            if tool_idx >= safe_tools.len() {
+                skipped_patch_count += 1;
+                continue;
+            }
+            let mut candidate_tools = safe_tools.clone();
+            if !apply_ops(&mut candidate_tools, tool_idx, &patch.operations) {
+                skipped_patch_count += 1;
+                continue;
+            }
+            let candidate_catalog = Catalog::new(candidate_tools);
+            let candidate_report = auditor.audit(&candidate_catalog);
+            if candidate_report.summary.error_count <= safe_report.summary.error_count
+                && candidate_report.summary.overall_score >= safe_report.summary.overall_score
+            {
+                safe_tools = candidate_catalog.tools().to_vec();
+                safe_report = candidate_report;
+                applied_patch_count += 1;
+                applied_codes_set.insert(patch.code.clone());
+            } else {
+                skipped_patch_count += 1;
+            }
+        }
+        (Catalog::new(safe_tools), safe_report)
+    } else {
+        (fixed_catalog, after)
+    };
+
     let report = ApplyReport {
         schema_version: SCHEMA_VERSION.into(),
         min_confidence,
