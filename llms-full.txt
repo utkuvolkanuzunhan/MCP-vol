@@ -141,7 +141,7 @@ let diff: AuditDiff = diff_reports(&baseline_report, &current_report);
 // Wire-only ToolSpec::fingerprint() excludes source_location/source_server so moving code lines
 // never causes false cache-busting alerts.
 // Fields: score_delta, token_delta, session_cost_delta_usd, error_delta, warning_delta,
-// new_findings, resolved_findings, added_tools, removed_tools, modified_tools,
+// new_findings, resolved_findings, added_tools, removed_tools, modified_tools, reordered_tools,
 // cache_busting_change, regressed
 ```
 

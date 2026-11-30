@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 
 use crate::auditor::AuditConfig;
-use crate::model::{Catalog, CollisionPair, Dimension, Finding, RuleMeta, Severity, ToolSpec};
+use crate::collision::IndexedCollision;
+use crate::model::{Catalog, Dimension, Finding, RuleMeta, Severity, ToolSpec};
 use crate::schema::{
     collect_schema_params, has_description, inspect_schema_integrity, is_empty_output_schema,
     schema_is_string, SchemaParam,
@@ -211,45 +212,65 @@ pub fn all_rules() -> Vec<RuleMeta> {
     ]
 }
 
+/// A finding tagged with the catalog tool indices that produced it (when applicable).
+pub(crate) struct IndexedFinding {
+    pub(crate) tool_idx: Option<usize>,
+    pub(crate) related_idx: Option<usize>,
+    pub(crate) finding: Finding,
+}
+
 /// Evaluates all enabled per-tool and cross-tool rules (`VOL001`–`VOL024`).
 pub(crate) fn evaluate_rules(
     catalog: &Catalog,
-    collisions: &[CollisionPair],
+    collisions: &[IndexedCollision],
     config: &AuditConfig,
-) -> Vec<Finding> {
+) -> Vec<IndexedFinding> {
     let disabled: BTreeSet<&str> = config.disabled_rules.iter().map(String::as_str).collect();
+    let tools = catalog.tools();
     let mut findings = Vec::new();
 
-    for tool in catalog.tools() {
-        check_vol001(tool, &disabled, &mut findings);
-        check_vol002(tool, &disabled, &mut findings);
-        check_vol003(tool, &disabled, &mut findings);
-        check_vol004(tool, catalog.len(), &disabled, &mut findings);
-        check_vol006(tool, &disabled, &mut findings);
-        check_vol007(tool, &disabled, &mut findings);
-        check_vol008(tool, &disabled, &mut findings);
-        check_vol009(tool, &disabled, &mut findings);
-        check_vol010(tool, &disabled, &mut findings);
-        check_vol011(tool, &disabled, &mut findings);
-        check_vol012_tool(tool, config, &disabled, &mut findings);
-        check_vol013(tool, &disabled, &mut findings);
-        check_vol016(tool, &disabled, &mut findings);
-        check_vol017_tool(tool, &disabled, &mut findings);
-        check_vol018(tool, &disabled, &mut findings);
-        check_vol019(tool, &disabled, &mut findings);
-        check_vol020_vol021_vol023(tool, &disabled, &mut findings);
-        check_vol022_tool(tool, &disabled, &mut findings);
-        check_vol024(tool, &disabled, &mut findings);
+    for (idx, tool) in tools.iter().enumerate() {
+        let mut tool_findings = Vec::new();
+        check_vol001(tool, &disabled, &mut tool_findings);
+        check_vol002(tool, &disabled, &mut tool_findings);
+        check_vol003(tool, &disabled, &mut tool_findings);
+        check_vol004(tool, catalog.len(), &disabled, &mut tool_findings);
+        check_vol006(tool, &disabled, &mut tool_findings);
+        check_vol007(tool, &disabled, &mut tool_findings);
+        check_vol008(tool, &disabled, &mut tool_findings);
+        check_vol009(tool, &disabled, &mut tool_findings);
+        check_vol010(tool, &disabled, &mut tool_findings);
+        check_vol011(tool, &disabled, &mut tool_findings);
+        check_vol012_tool(tool, config, &disabled, &mut tool_findings);
+        check_vol013(tool, &disabled, &mut tool_findings);
+        check_vol016(tool, &disabled, &mut tool_findings);
+        check_vol017_tool(tool, &disabled, &mut tool_findings);
+        check_vol018(tool, &disabled, &mut tool_findings);
+        check_vol019(tool, &disabled, &mut tool_findings);
+        check_vol020_vol021_vol023(tool, &disabled, &mut tool_findings);
+        check_vol022_tool(tool, &disabled, &mut tool_findings);
+        check_vol024(tool, &disabled, &mut tool_findings);
+        findings.extend(tool_findings.into_iter().map(|finding| IndexedFinding {
+            tool_idx: Some(idx),
+            related_idx: None,
+            finding,
+        }));
     }
 
-    check_vol017_catalog(catalog, &disabled, &mut findings);
+    let mut catalog_findings = Vec::new();
+    check_vol017_catalog(catalog, &disabled, &mut catalog_findings);
+    findings.extend(catalog_findings.into_iter().map(|finding| IndexedFinding {
+        tool_idx: None,
+        related_idx: None,
+        finding,
+    }));
     check_vol022_catalog(catalog, &disabled, &mut findings);
 
     // Catalog-wide token budget check (part of VOL012).
     if !disabled.contains("VOL012") {
         let total_tokens = catalog.estimated_total_tokens();
         if total_tokens > config.max_catalog_tokens {
-            findings.push(Finding {
+            let finding = Finding {
                 code: "VOL012".into(),
                 slug: "token-budget-exceeded".into(),
                 severity: Severity::Warn,
@@ -269,18 +290,18 @@ pub(crate) fn evaluate_rules(
                 fix_hint: "Trim verbose descriptions, remove duplicate prose, or split tools behind on-demand tool search (e.g., rmcp ToolSearchServer).".into(),
                 source_location: None,
                 source_server: None,
+            };
+            findings.push(IndexedFinding {
+                tool_idx: None,
+                related_idx: None,
+                finding,
             });
         }
     }
 
     // Cross-tool rules: VOL005, VOL014, VOL015.
-    let tool_map: BTreeMap<&str, &ToolSpec> = catalog
-        .tools()
-        .iter()
-        .map(|t| (t.name.as_str(), t))
-        .collect();
-
-    for pair in collisions {
+    for col in collisions {
+        let pair = &col.pair;
         let is_exact_dup = pair.tool_a == pair.tool_b;
 
         // VOL014: critical intent or name collision.
@@ -295,7 +316,7 @@ pub(crate) fn evaluate_rules(
                     pair.score, config.collision_threshold, pair.tool_a, pair.tool_b
                 )
             };
-            findings.push(Finding {
+            let finding = Finding {
                 code: "VOL014".into(),
                 slug: "tool-intent-collision".into(),
                 severity: Severity::Error,
@@ -318,6 +339,11 @@ pub(crate) fn evaluate_rules(
                 ),
                 source_location: None,
                 source_server: None,
+            };
+            findings.push(IndexedFinding {
+                tool_idx: Some(col.idx_a),
+                related_idx: Some(col.idx_b),
+                finding,
             });
         }
 
@@ -326,16 +352,13 @@ pub(crate) fn evaluate_rules(
             && !is_exact_dup
             && pair.score >= config.sibling_disambiguation_threshold
         {
-            if let (Some(ta), Some(tb)) = (
-                tool_map.get(pair.tool_a.as_str()),
-                tool_map.get(pair.tool_b.as_str()),
-            ) {
+            if let (Some(ta), Some(tb)) = (tools.get(col.idx_a), tools.get(col.idx_b)) {
                 let da = ta.description.as_deref().unwrap_or_default().to_lowercase();
                 let db = tb.description.as_deref().unwrap_or_default().to_lowercase();
                 let a_names_b = da.contains(&tb.name.to_lowercase());
                 let b_names_a = db.contains(&ta.name.to_lowercase());
                 if !a_names_b && !b_names_a {
-                    findings.push(Finding {
+                    let finding = Finding {
                         code: "VOL005".into(),
                         slug: "missing-sibling-disambiguation".into(),
                         severity: Severity::Warn,
@@ -357,6 +380,11 @@ pub(crate) fn evaluate_rules(
                         ),
                         source_location: None,
                         source_server: None,
+                    };
+                    findings.push(IndexedFinding {
+                        tool_idx: Some(col.idx_a),
+                        related_idx: Some(col.idx_b),
+                        finding,
                     });
                 }
             }
@@ -364,16 +392,17 @@ pub(crate) fn evaluate_rules(
 
         // VOL015: shadowed-tool asymmetry (TDQS formula).
         if !disabled.contains("VOL015") && pair.shadowing_risk {
-            if let (Some(cheap), Some(expensive)) = (&pair.cheaper_tool, &pair.expensive_tool) {
-                let cheap_cost = tool_map
-                    .get(cheap.as_str())
-                    .map(|t| t.invocation_cost())
-                    .unwrap_or(0);
-                let expensive_cost = tool_map
-                    .get(expensive.as_str())
-                    .map(|t| t.invocation_cost())
-                    .unwrap_or(0);
-                findings.push(Finding {
+            if let (Some(cheap_idx), Some(expensive_idx)) = (col.cheaper_idx, col.expensive_idx) {
+                let (Some(cheap_tool), Some(expensive_tool)) =
+                    (tools.get(cheap_idx), tools.get(expensive_idx))
+                else {
+                    continue;
+                };
+                let cheap = &cheap_tool.name;
+                let expensive = &expensive_tool.name;
+                let cheap_cost = cheap_tool.invocation_cost();
+                let expensive_cost = expensive_tool.invocation_cost();
+                let finding = Finding {
                     code: "VOL015".into(),
                     slug: "shadowed-tool-asymmetry".into(),
                     severity: Severity::Warn,
@@ -398,6 +427,11 @@ pub(crate) fn evaluate_rules(
                     ),
                     source_location: None,
                     source_server: None,
+                };
+                findings.push(IndexedFinding {
+                    tool_idx: Some(expensive_idx),
+                    related_idx: Some(cheap_idx),
+                    finding,
                 });
             }
         }
@@ -406,16 +440,19 @@ pub(crate) fn evaluate_rules(
     // A static source scan can find a field declared through an expression it cannot
     // evaluate (a function call, an import from an unscanned file). Such a field is
     // unknown, not missing: drop findings that would report it as missing or wrong.
-    findings.retain(|f| !targets_unresolved(f, &tool_map));
+    findings.retain(|entry| !targets_unresolved(entry, tools));
 
     // Deterministic ordering: highest severity first, then code, then tool name.
     findings.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then_with(|| a.code.cmp(&b.code))
-            .then_with(|| a.tool.cmp(&b.tool))
-            .then_with(|| a.related_tool.cmp(&b.related_tool))
-            .then_with(|| a.json_pointer.cmp(&b.json_pointer))
+        b.finding
+            .severity
+            .cmp(&a.finding.severity)
+            .then_with(|| a.finding.code.cmp(&b.finding.code))
+            .then_with(|| a.finding.tool.cmp(&b.finding.tool))
+            .then_with(|| a.finding.related_tool.cmp(&b.finding.related_tool))
+            .then_with(|| a.finding.json_pointer.cmp(&b.finding.json_pointer))
+            .then_with(|| a.tool_idx.cmp(&b.tool_idx))
+            .then_with(|| a.related_idx.cmp(&b.related_idx))
     });
 
     findings
@@ -1920,12 +1957,16 @@ fn check_vol022_tool(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<F
     });
 }
 
-fn check_vol022_catalog(catalog: &Catalog, disabled: &BTreeSet<&str>, out: &mut Vec<Finding>) {
+fn check_vol022_catalog(
+    catalog: &Catalog,
+    disabled: &BTreeSet<&str>,
+    out: &mut Vec<IndexedFinding>,
+) {
     if disabled.contains("VOL022") || catalog.len() < 2 {
         return;
     }
-    let mut by_desc: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for tool in catalog.tools() {
+    let mut by_desc: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+    for (idx, tool) in catalog.tools().iter().enumerate() {
         let Some(desc) = tool.description.as_deref() else {
             continue;
         };
@@ -1936,20 +1977,20 @@ fn check_vol022_catalog(catalog: &Catalog, disabled: &BTreeSet<&str>, out: &mut 
             .to_lowercase();
         if norm.len() >= 12 {
             let entry = by_desc.entry(norm).or_default();
-            if !entry.contains(&tool.name) {
-                entry.push(tool.name.clone());
+            if !entry.iter().any(|(_, name)| *name == tool.name) {
+                entry.push((idx, tool.name.clone()));
             }
         }
     }
-    for (_norm, mut names) in by_desc {
-        if names.len() < 2 {
+    for (_norm, mut entries) in by_desc {
+        if entries.len() < 2 {
             continue;
         }
-        names.sort();
-        let primary = names[0].clone();
-        let others = &names[1..];
-        for dup in others {
-            out.push(Finding {
+        entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let names: Vec<String> = entries.iter().map(|(_, n)| n.clone()).collect();
+        let (primary_idx, primary) = &entries[0];
+        for (dup_idx, dup) in &entries[1..] {
+            let finding = Finding {
                 code: "VOL022".into(),
                 slug: "duplicate-or-placeholder-description".into(),
                 severity: Severity::Warn,
@@ -1971,6 +2012,11 @@ fn check_vol022_catalog(catalog: &Catalog, disabled: &BTreeSet<&str>, out: &mut 
                 ),
                 source_location: None,
                 source_server: None,
+            };
+            out.push(IndexedFinding {
+                tool_idx: Some(*dup_idx),
+                related_idx: Some(*primary_idx),
+                finding,
             });
         }
     }
@@ -2293,22 +2339,18 @@ fn tool_relative_pointer(finding: &Finding) -> Option<&str> {
     (rest.is_empty() || rest.starts_with('/')).then_some(rest)
 }
 
-fn targets_unresolved(finding: &Finding, tools: &BTreeMap<&str, &ToolSpec>) -> bool {
+fn targets_unresolved(entry: &IndexedFinding, tools: &[ToolSpec]) -> bool {
+    let finding = &entry.finding;
     // An exact duplicate or a near-identical pair is a fact about names and known
     // prose; an unknown field cannot make it go away.
     if finding.code == "VOL014" {
         return false;
     }
-    let Some(tool) = tools.get(finding.tool.as_str()) else {
+    let Some(tool) = entry.tool_idx.and_then(|i| tools.get(i)) else {
         return false;
     };
-    if tool.unresolved.is_empty()
-        && finding
-            .related_tool
-            .as_deref()
-            .and_then(|r| tools.get(r))
-            .is_none_or(|t| t.unresolved.is_empty())
-    {
+    let related = entry.related_idx.and_then(|i| tools.get(i));
+    if tool.unresolved.is_empty() && related.is_none_or(|t| t.unresolved.is_empty()) {
         return false;
     }
     if let Some(rel) = tool_relative_pointer(finding) {
@@ -2318,12 +2360,7 @@ fn targets_unresolved(finding: &Finding, tools: &BTreeMap<&str, &ToolSpec>) -> b
     }
     // VOL005 reads both siblings' prose: an unknown description on either side
     // means the cross-reference may well be there.
-    finding.code == "VOL005"
-        && finding
-            .related_tool
-            .as_deref()
-            .and_then(|r| tools.get(r))
-            .is_some_and(|t| t.is_unresolved("/description"))
+    finding.code == "VOL005" && related.is_some_and(|t| t.is_unresolved("/description"))
 }
 
 fn escape_pointer(segment: &str) -> String {

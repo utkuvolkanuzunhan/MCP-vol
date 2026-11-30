@@ -36,6 +36,7 @@ pub fn json_schema_for(target: SchemaTarget) -> Value {
             "type": "object",
             "additionalProperties": false,
             "properties": {
+                "$schema": { "type": "string" },
                 "collision_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.72 },
                 "sibling_disambiguation_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.50 },
                 "shadow_similarity_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.30 },
@@ -106,7 +107,8 @@ pub fn json_schema_for(target: SchemaTarget) -> Value {
                     }
                 },
                 "collisions": { "type": "array", "items": { "type": "object" } },
-                "tool_fingerprints": { "type": "object", "additionalProperties": { "type": "string" } }
+                "tool_fingerprints": { "type": "object", "additionalProperties": { "type": "string" } },
+                "tool_order": { "type": "array", "items": { "type": "string" } }
             }
         }),
         SchemaTarget::EvalReport => json!({
@@ -146,6 +148,7 @@ pub fn json_schema_for(target: SchemaTarget) -> Value {
                 "added_tools": { "type": "array", "items": { "type": "string" } },
                 "removed_tools": { "type": "array", "items": { "type": "string" } },
                 "modified_tools": { "type": "array", "items": { "type": "string" } },
+                "reordered_tools": { "type": "array", "items": { "type": "string" } },
                 "cache_busting_change": { "type": "boolean" },
                 "regressed": { "type": "boolean" }
             }

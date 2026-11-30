@@ -338,6 +338,13 @@ mod splice {
         value: Span,
     }
 
+    #[derive(Clone, Copy)]
+    struct ParentStyle<'a> {
+        multiline: bool,
+        spaced: bool,
+        indent: &'a str,
+    }
+
     /// Returns `text` with the differences between `old` and `new` spliced in, or `None` when
     /// a safe minimal edit cannot be built (the caller then re-serializes the document).
     pub(super) fn apply(text: &str, old: &Node, new: &Node) -> Option<String> {
@@ -348,7 +355,12 @@ mod splice {
         p.ws();
         let root = p.value()?;
         let mut edits = Vec::new();
-        diff(text, old, new, &root, &mut edits)?;
+        let style = ParentStyle {
+            multiline: false,
+            spaced: text.contains(": "),
+            indent: "",
+        };
+        diff(text, old, new, &root, style, &mut edits)?;
         edits.sort_by_key(|e: &(usize, usize, String)| (e.0, e.1));
         if edits.windows(2).any(|w| w[0].1 > w[1].0) {
             return None;
@@ -368,6 +380,7 @@ mod splice {
         old: &Node,
         new: &Node,
         span: &Span,
+        parent: ParentStyle<'_>,
         edits: &mut Vec<(usize, usize, String)>,
     ) -> Option<()> {
         if old == new {
@@ -377,10 +390,20 @@ mod splice {
             (Node::Object(o), Node::Object(n), Kind::Object(members))
                 if o.len() == members.len() =>
             {
+                let obj_slice = &text[span.start..span.end];
+                let child_style = ParentStyle {
+                    multiline: obj_slice.contains('\n'),
+                    spaced: if members.is_empty() {
+                        parent.spaced
+                    } else {
+                        obj_slice.contains(": ")
+                    },
+                    indent: line_indent(text, span.start),
+                };
                 for (idx, m) in members.iter().enumerate() {
                     let old_v = &o[idx].1;
                     match n.iter().find(|(k, _)| *k == m.key) {
-                        Some((_, new_v)) => diff(text, old_v, new_v, &m.value, edits)?,
+                        Some((_, new_v)) => diff(text, old_v, new_v, &m.value, child_style, edits)?,
                         None => edits.push(removal(members, idx)),
                     }
                 }
@@ -389,15 +412,20 @@ mod splice {
                     .filter(|(k, _)| !o.iter().any(|(ok, _)| ok == k))
                     .collect();
                 if !added.is_empty() {
-                    edits.push(insertion(text, span, members, &added)?);
+                    edits.push(insertion(text, span, members, &added, parent)?);
                 }
                 Some(())
             }
             (Node::Array(o), Node::Array(n), Kind::Array(items))
                 if o.len() == n.len() && o.len() == items.len() =>
             {
+                let child_style = ParentStyle {
+                    multiline: text[span.start..span.end].contains('\n'),
+                    spaced: parent.spaced,
+                    indent: line_indent(text, span.start),
+                };
                 for ((ov, nv), sp) in o.iter().zip(n).zip(items) {
-                    diff(text, ov, nv, sp, edits)?;
+                    diff(text, ov, nv, sp, child_style, edits)?;
                 }
                 Some(())
             }
@@ -426,8 +454,46 @@ mod splice {
         span: &Span,
         members: &[Member],
         added: &[&(String, Node)],
+        parent: ParentStyle<'_>,
     ) -> Option<(usize, usize, String)> {
-        let last = members.last()?;
+        let Some(last) = members.last() else {
+            let multiline = text[span.start..span.end].contains('\n') || parent.multiline;
+            let base_indent = line_indent(text, span.start);
+            let step = base_indent
+                .strip_prefix(parent.indent)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("  ");
+            let child_indent = format!("{base_indent}{step}");
+            let mut out = String::from("{");
+            for (idx, (key, value)) in added.iter().enumerate() {
+                let key = serde_json::to_string(key).ok()?;
+                if multiline {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&format!(
+                        "\n{child_indent}{key}: {}",
+                        render(value, true, &child_indent)?
+                    ));
+                } else {
+                    let (comma, colon) = if parent.spaced {
+                        (", ", ": ")
+                    } else {
+                        (",", ":")
+                    };
+                    if idx > 0 {
+                        out.push_str(comma);
+                    }
+                    out.push_str(&format!("{key}{colon}{}", render(value, false, "")?));
+                }
+            }
+            if multiline {
+                out.push_str(&format!("\n{base_indent}}}"));
+            } else {
+                out.push('}');
+            }
+            return Some((span.start, span.end, out));
+        };
         let multiline = text[span.start..span.end].contains('\n');
         let spaced = text[span.start..span.end].contains(": ");
         let mut out = String::new();
@@ -746,6 +812,52 @@ mod tests {
         assert_eq!(
             out,
             r#"{"b":[1,-2,3.5,1000.0,true,null,"é"],"a":{"y":{},"x":[]},"c":18446744073709551615}"#
+        );
+    }
+
+    #[test]
+    fn d2_splices_into_empty_object_without_reformatting() {
+        // Two-line compact catalog: only the second tool's empty `properties:{}` changes.
+        let compact = concat!(
+            r#"[{"name":"get_time","description":"Returns the current UTC time as an ISO 8601 string.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},"#,
+            "\n",
+            r#"{"name":"list_items","description":"Lists every inventory item stored locally.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}]"#,
+            "\n"
+        );
+        let out = fix(compact);
+        assert_reparses_to_fixed(compact, &out);
+        let raw_lines: Vec<&str> = compact.lines().collect();
+        let out_lines: Vec<&str> = out.lines().collect();
+        assert_eq!(out_lines.len(), 2, "{out}");
+        assert_eq!(out_lines[0], raw_lines[0], "{out}");
+        assert!(out_lines[1].contains(r#""properties":{"limit":"#), "{out}");
+
+        // Pretty-printed catalog with 4-space indentation keeps surrounding formatting.
+        let pretty = concat!(
+            "{\n",
+            "    \"tools\": [\n",
+            "        {\n",
+            "            \"name\": \"list_items\",\n",
+            "            \"description\": \"Lists every inventory item stored locally.\",\n",
+            "            \"inputSchema\": {\n",
+            "                \"type\": \"object\",\n",
+            "                \"properties\": {}\n",
+            "            },\n",
+            "            \"annotations\": { \"readOnlyHint\": true, \"destructiveHint\": false, \"idempotentHint\": true, \"openWorldHint\": false }\n",
+            "        }\n",
+            "    ]\n",
+            "}\n"
+        );
+        let pretty_out = fix(pretty);
+        assert_reparses_to_fixed(pretty, &pretty_out);
+        assert!(
+            pretty_out.contains("            \"annotations\": { \"readOnlyHint\": true, \"destructiveHint\": false, \"idempotentHint\": true, \"openWorldHint\": false }"),
+            "untouched annotation line was reformatted:\n{pretty_out}"
+        );
+        assert!(
+            pretty_out
+                .contains("                \"properties\": {\n                    \"limit\":"),
+            "inserted key did not match 4-space indentation:\n{pretty_out}"
         );
     }
 }

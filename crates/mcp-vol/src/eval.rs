@@ -675,8 +675,10 @@ impl RankerComparison {
     /// Formats a GitHub-Flavored Markdown comparison table.
     pub fn to_markdown(&self) -> String {
         let mut out = format!(
-            "### `mcp-vol` Ranker Comparison ({} cases, top-{}) — Winner: **`{}`**\n\n",
-            self.total_cases, self.top_k, self.winner
+            "### `mcp-vol` Ranker Comparison ({} cases, top-{}) — Winner: **{}**\n\n",
+            self.total_cases,
+            self.top_k,
+            md_code(&self.winner, false)
         );
         out.push_str(&format!(
             "| Ranker | Top-1 Accuracy | Recall@{} | MRR | NDCG@{} | Misses |\n",
@@ -685,8 +687,8 @@ impl RankerComparison {
         out.push_str("|---|---:|---:|---:|---:|---:|\n");
         for row in &self.results {
             out.push_str(&format!(
-                "| `{}` | **{:.1}%** | {:.1}% | `{:.4}` | `{:.4}` | {} |\n",
-                row.ranker,
+                "| {} | **{:.1}%** | {:.1}% | `{:.4}` | `{:.4}` | {} |\n",
+                md_code(&row.ranker, true),
                 row.top1_accuracy * 100.0,
                 row.recall_at_k * 100.0,
                 row.mrr,

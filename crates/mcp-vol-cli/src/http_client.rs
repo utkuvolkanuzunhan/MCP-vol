@@ -392,6 +392,11 @@ fn http_post_json(
 
     let trimmed = decoded_body.trim();
     if trimmed.is_empty() {
+        if body.get("id").is_some() {
+            return Err(
+                "MCP HTTP server returned an empty body for a JSON-RPC request".to_string(),
+            );
+        }
         return Ok(HttpJsonResponse {
             payload: json!({}),
             session_id: resp_session_id,
@@ -400,7 +405,7 @@ fn http_post_json(
 
     let json_text = if is_sse || trimmed.starts_with("event:") || trimmed.starts_with("data:") {
         extract_sse_response(trimmed, body.get("id"))
-            .ok_or_else(|| "SSE stream contained no JSON `data:` payload".to_string())?
+            .ok_or_else(|| "SSE stream contained no matching JSON-RPC response".to_string())?
     } else {
         trimmed.to_string()
     };
@@ -497,7 +502,10 @@ fn response_progress(raw: &[u8], request_id: Option<&Value>) -> Progress {
         if framed_done == Some(true) || sse_has_response(&text, request_id) {
             return Progress::Complete;
         }
-        return Progress::Open;
+        return match framed_done {
+            Some(false) => Progress::Short,
+            _ => Progress::Open,
+        };
     }
     match framed_done {
         Some(true) => Progress::Complete,
@@ -541,7 +549,16 @@ fn read_response<R: DeadlineRead>(
     loop {
         stream.set_read_budget(remaining(ex.deadline, ex.addr)?);
         match stream.read(&mut buf) {
-            Ok(0) => return Ok(raw),
+            Ok(0) => {
+                if response_progress(&raw, ex.request_id) == Progress::Short {
+                    let what = if tls { "HTTPS" } else { "HTTP" };
+                    return Err(format!(
+                        "{what} response from {} was truncated before the declared body length",
+                        ex.addr
+                    ));
+                }
+                return Ok(raw);
+            }
             Ok(n) => {
                 raw.extend_from_slice(&buf[..n]);
                 check_response_size(&raw, ex.addr)?;
@@ -753,8 +770,9 @@ fn sse_has_response(sse: &str, request_id: Option<&Value>) -> bool {
 ///
 /// Per the SSE spec, the `data:` lines of one event are joined with `\n`; events end at a
 /// blank line. A Streamable HTTP server may send notifications or its own requests on the same
-/// stream before or after the response, so the event whose `id` matches `request_id` (and that
-/// has no `method`) wins; without such an event the last JSON object is used.
+/// stream before or after the response, so when `request_id` is `Some` only a non-method JSON-RPC
+/// response matching that `id` (or an `id: null` JSON-RPC error) is accepted; when `request_id`
+/// is `None` the last JSON object is used.
 fn extract_sse_response(sse: &str, request_id: Option<&Value>) -> Option<String> {
     let mut events = Vec::new();
     let mut data: Option<String> = None;
@@ -790,6 +808,15 @@ fn extract_sse_response(sse: &str, request_id: Option<&Value>) -> Option<String>
         {
             return Some(text.clone());
         }
+        return objects
+            .iter()
+            .rev()
+            .find(|(_, v)| {
+                v.get("method").is_none()
+                    && v.get("error").is_some()
+                    && v.get("id").is_none_or(Value::is_null)
+            })
+            .map(|(text, _)| text.clone());
     }
     objects.last().map(|(text, _)| text.clone())
 }
@@ -958,5 +985,69 @@ mod tests {
         assert!(is_loopback_host("127.0.0.1"));
         assert!(is_loopback_host("[::1]"));
         assert!(!is_loopback_host("mcp.example.com"));
+    }
+
+    struct MockStream(std::io::Cursor<Vec<u8>>);
+
+    impl Read for MockStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl DeadlineRead for MockStream {
+        fn set_read_budget(&mut self, _budget: Duration) {}
+    }
+
+    #[test]
+    fn f18_read_response_rejects_truncated_clean_eof_and_sse_notification_fallback() {
+        let req_id = json!(1);
+        let ex = Exchange {
+            wire: b"",
+            addr: "127.0.0.1:8080",
+            request_id: Some(&req_id),
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+
+        // 1) Truncated Content-Length ending in clean EOF (`Ok(0)`).
+        let truncated_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n".to_vec();
+        let mut s1 = MockStream(std::io::Cursor::new(truncated_cl));
+        assert!(
+            read_response(&mut s1, &ex, false).is_err(),
+            "truncated Content-Length on clean EOF must error"
+        );
+
+        // 2) Truncated chunked SSE containing only a notification and no `0\r\n\r\n` terminator.
+        let note = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
+        let truncated_sse = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{note}\r\n",
+            note.len()
+        );
+        let mut s2 = MockStream(std::io::Cursor::new(truncated_sse.into_bytes()));
+        assert!(
+            read_response(&mut s2, &ex, false).is_err(),
+            "truncated chunked SSE on clean EOF must error"
+        );
+
+        // 3) SSE extractor must not return a notification or server request for an id-bearing request.
+        assert!(
+            extract_sse_response(note, Some(&req_id)).is_none(),
+            "notification must not satisfy a JSON-RPC request"
+        );
+        let server_req = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\n";
+        assert!(
+            extract_sse_response(server_req, Some(&req_id)).is_none(),
+            "server-to-client request must not satisfy a JSON-RPC request"
+        );
+
+        // Guard: unframed HTTP response closed cleanly at EOF still succeeds.
+        let unframed =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+                .to_vec();
+        let mut s3 = MockStream(std::io::Cursor::new(unframed));
+        assert!(read_response(&mut s3, &ex, false).is_ok());
+
+        // Guard: notification-only SSE stream without a request id still returns the last event.
+        assert!(extract_sse_response(note, None).is_some());
     }
 }
