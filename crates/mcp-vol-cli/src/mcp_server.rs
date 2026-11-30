@@ -447,6 +447,22 @@ fn handle_tool_call(id_val: Value, params: &Value) -> Value {
     }
 }
 
+fn parse_threshold_arg(args: &Value, name: &str) -> Result<Option<f32>, String> {
+    let Some(raw) = args.get(name) else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let val = raw
+        .as_f64()
+        .ok_or_else(|| format!("`{name}` must be a number between 0.0 and 1.0"))?;
+    if !(0.0..=1.0).contains(&val) {
+        return Err(format!("`{name}` must be between 0.0 and 1.0, got {val}"));
+    }
+    Ok(Some(val as f32))
+}
+
 fn exec_audit(args: &Value) -> Result<Value, String> {
     let catalog_json = args
         .get("catalog_json")
@@ -455,8 +471,8 @@ fn exec_audit(args: &Value) -> Result<Value, String> {
     let catalog = Catalog::from_mcp_json(catalog_json).map_err(|e| e.to_string())?;
 
     let mut cfg = AuditConfig::default();
-    if let Some(t) = args.get("collision_threshold").and_then(Value::as_f64) {
-        cfg.collision_threshold = t as f32;
+    if let Some(t) = parse_threshold_arg(args, "collision_threshold")? {
+        cfg.collision_threshold = t;
     }
     if let Some(m) = args.get("max_tool_tokens").and_then(Value::as_u64) {
         cfg.max_tool_tokens = m as usize;
@@ -533,22 +549,30 @@ fn exec_collisions(args: &Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "missing required string argument `catalog_json`".to_string())?;
     let catalog = Catalog::from_mcp_json(catalog_json).map_err(|e| e.to_string())?;
-    let min_sim = args
-        .get("min_similarity")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.50) as f32;
+    let min_sim = parse_threshold_arg(args, "min_similarity")?.unwrap_or(0.50);
 
     let cfg = AuditConfig {
         sibling_disambiguation_threshold: min_sim,
         ..AuditConfig::default()
     };
+    let collision_threshold = cfg.collision_threshold;
     let report = Auditor::new(cfg).audit(&catalog);
+    let collisions: Vec<_> = report
+        .collisions
+        .into_iter()
+        .filter(|p| p.score >= min_sim)
+        .collect();
+    let collision_count = collisions
+        .iter()
+        .filter(|p| p.tool_a == p.tool_b || p.score >= collision_threshold)
+        .count();
+    let shadowing_count = collisions.iter().filter(|p| p.shadowing_risk).count();
 
     Ok(json!({
         "tool_count": report.summary.tool_count,
-        "collision_count": report.summary.collision_count,
-        "shadowing_count": report.summary.shadowing_count,
-        "collisions": report.collisions,
+        "collision_count": collision_count,
+        "shadowing_count": shadowing_count,
+        "collisions": collisions,
     }))
 }
 
@@ -609,5 +633,113 @@ mod tests {
         assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2024-11-05");
         assert_eq!(negotiate_protocol_version(Some("1999-01-01")), "2025-11-25");
         assert_eq!(negotiate_protocol_version(None), "2025-11-25");
+    }
+
+    #[test]
+    fn f16_detect_tool_collisions_filters_by_min_similarity_and_validates_thresholds() {
+        let catalog = json!({
+            "tools": [
+                {
+                    "name": "search_docs",
+                    "description": "Searches project documentation pages and returns matching markdown snippets.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Search text." },
+                            "limit": { "type": "integer", "description": "Max snippets." }
+                        }
+                    }
+                },
+                {
+                    "name": "find_documents",
+                    "description": "Finds technical reference documentation pages and returns ranked wiki excerpts.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Search text." },
+                            "limit": { "type": "integer", "description": "Max snippets." }
+                        }
+                    }
+                },
+                {
+                    "name": "list_players",
+                    "description": "Returns all players in the league roster without filtering.",
+                    "inputSchema": { "type": "object", "properties": {} }
+                },
+                {
+                    "name": "query_players_filtered",
+                    "description": "Queries players in the league roster filtered by team, role, season, and active status.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "team": { "type": "string", "description": "Team code." },
+                            "role": { "type": "string", "enum": ["forward", "guard", "center"], "description": "Position." },
+                            "season": { "type": "integer", "description": "Season year." },
+                            "active_only": { "type": "boolean", "description": "Only active players." }
+                        },
+                        "required": ["team", "season"]
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let high = exec_collisions(&json!({
+            "catalog_json": catalog,
+            "min_similarity": 0.90
+        }))
+        .unwrap();
+        assert_eq!(high["collisions"].as_array().unwrap().len(), 0, "{high}");
+        assert_eq!(high["collision_count"], 0, "{high}");
+        assert_eq!(high["shadowing_count"], 0, "{high}");
+
+        // Guard: lowering `min_similarity` back to 0.50 still returns the ~0.75 doc pair.
+        let mid = exec_collisions(&json!({
+            "catalog_json": catalog,
+            "min_similarity": 0.50
+        }))
+        .unwrap();
+        assert!(
+            mid["collisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["tool_a"] == "find_documents" && p["tool_b"] == "search_docs"),
+            "{mid}"
+        );
+
+        // Threshold validation in `audit_mcp_tools` and `detect_tool_collisions`.
+        for bad in [json!(1.5), json!(-0.1), json!("0.5")] {
+            assert!(
+                exec_audit(&json!({
+                    "catalog_json": catalog,
+                    "collision_threshold": bad
+                }))
+                .is_err(),
+                "exec_audit accepted invalid collision_threshold {bad}"
+            );
+            assert!(
+                exec_collisions(&json!({
+                    "catalog_json": catalog,
+                    "min_similarity": bad
+                }))
+                .is_err(),
+                "exec_collisions accepted invalid min_similarity {bad}"
+            );
+        }
+
+        // Guard: boundary values 0.0 and 1.0 are valid.
+        for ok in [0.0, 1.0] {
+            assert!(exec_audit(&json!({
+                "catalog_json": catalog,
+                "collision_threshold": ok
+            }))
+            .is_ok());
+            assert!(exec_collisions(&json!({
+                "catalog_json": catalog,
+                "min_similarity": ok
+            }))
+            .is_ok());
+        }
     }
 }

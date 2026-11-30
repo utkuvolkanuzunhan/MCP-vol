@@ -251,7 +251,7 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ConfidenceArg::High)]
         min_confidence: ConfidenceArg,
 
-        /// Overwrite the input JSON file in-place with the fixed `{"tools":[...]}` catalog and print the before/after summary.
+        /// Write the fixed tools back into the input JSON file, keeping its structure and formatting; the file is re-read and must audit as reported.
         #[arg(long)]
         write: bool,
 
@@ -780,6 +780,15 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             if let Some(m) = max_catalog_tokens {
                 cfg.max_catalog_tokens = m;
             }
+            if !disabled_rules.is_empty() {
+                let rules = all_rules();
+                let codes: Vec<&str> = rules.iter().map(|r| r.code.as_str()).collect();
+                for code in &disabled_rules {
+                    if let Some(warning) = unknown_rule_warning("`--disable` value", code, &codes) {
+                        eprintln!("warning: {warning}");
+                    }
+                }
+            }
             cfg.disabled_rules.extend(disabled_rules);
 
             render_audit_and_exit(&catalog, cfg, format, compact, max_findings)
@@ -1084,8 +1093,11 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             let (fixed_catalog, report) = apply_patches(&catalog, &cfg, min_confidence.into());
 
             if write {
-                // With nothing applied the file is left byte-for-byte untouched.
-                if report.applied_patch_count > 0 {
+                // With nothing applied (or if the audit did not improve) leave the file untouched.
+                if report.applied_patch_count > 0
+                    && report.errors_after <= report.errors_before
+                    && report.score_after >= report.score_before
+                {
                     let path = file.as_ref().expect("validated above");
                     write_fixed_catalog(path, &catalog, &fixed_catalog)?;
                 }
@@ -1171,6 +1183,24 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             min_recall,
             format,
         } => {
+            if let Some(t) = min_top1 {
+                validate_threshold("--min-top1", t).map_err(|e| {
+                    CliErr::new(
+                        "INVALID_ARGS",
+                        e,
+                        "Accuracy thresholds are fractions between 0.0 and 1.0 (e.g. `0.90`).",
+                    )
+                })?;
+            }
+            if let Some(t) = min_recall {
+                validate_threshold("--min-recall", t).map_err(|e| {
+                    CliErr::new(
+                        "INVALID_ARGS",
+                        e,
+                        "Recall thresholds are fractions between 0.0 and 1.0 (e.g. `0.95`).",
+                    )
+                })?;
+            }
             let catalog = load_catalog(
                 tools.as_ref(),
                 stdio.as_deref(),
@@ -1310,20 +1340,22 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                     "Generate reports first via `mcp-vol check <tools> --format json > current.json`.",
                 )
             })?;
-            let base_report: AuditReport = serde_json::from_str(&base_raw).map_err(|e| {
-                CliErr::new(
-                    "INVALID_REPORT_JSON",
-                    format!("invalid baseline report JSON: {e}"),
-                    "Run `mcp-vol schema audit` to inspect the expected AuditReport JSON schema.",
-                )
-            })?;
-            let curr_report: AuditReport = serde_json::from_str(&curr_raw).map_err(|e| {
-                CliErr::new(
-                    "INVALID_REPORT_JSON",
-                    format!("invalid current report JSON: {e}"),
-                    "Run `mcp-vol schema audit` to inspect the expected AuditReport JSON schema.",
-                )
-            })?;
+            let base_report: AuditReport =
+                serde_json::from_str(strip_bom(&base_raw)).map_err(|e| {
+                    CliErr::new(
+                        "INVALID_REPORT_JSON",
+                        format!("invalid baseline report JSON: {e}"),
+                        "Run `mcp-vol schema audit` to inspect the expected AuditReport JSON schema.",
+                    )
+                })?;
+            let curr_report: AuditReport =
+                serde_json::from_str(strip_bom(&curr_raw)).map_err(|e| {
+                    CliErr::new(
+                        "INVALID_REPORT_JSON",
+                        format!("invalid current report JSON: {e}"),
+                        "Run `mcp-vol schema audit` to inspect the expected AuditReport JSON schema.",
+                    )
+                })?;
 
             let diff = diff_reports(&base_report, &curr_report);
             let rendered = match format {
@@ -1580,7 +1612,7 @@ fn badge_data_from_report(path: &Path) -> Result<badge::BadgeData, CliErr> {
         )
     })?;
     let value: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| invalid(e.to_string()))?;
+        serde_json::from_str(strip_bom(&raw)).map_err(|e| invalid(e.to_string()))?;
     let summary = &value["summary"];
     let score = summary["overall_score"]
         .as_f64()
@@ -1589,6 +1621,17 @@ fn badge_data_from_report(path: &Path) -> Result<badge::BadgeData, CliErr> {
         .as_str()
         .and_then(badge::parse_tier)
         .ok_or_else(|| invalid("missing or unknown `summary.tier`".into()))?;
+    if summary
+        .get("tool_count")
+        .and_then(serde_json::Value::as_u64)
+        == Some(0)
+    {
+        return Err(CliErr::new(
+            "NO_TOOLS_FOUND",
+            format!("report '{}' audited 0 MCP tools", path.display()),
+            "Generate a report from a non-empty catalog before creating a README badge.",
+        ));
+    }
     Ok(badge::BadgeData {
         score: score as f32,
         tier,
@@ -1738,8 +1781,7 @@ fn load_config(explicit: Option<&Path>) -> Result<AuditConfig, CliErr> {
         )
     };
     let value: serde_json::Value =
-        serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
-            .map_err(|e| invalid(e.to_string()))?;
+        serde_json::from_str(strip_bom(&raw)).map_err(|e| invalid(e.to_string()))?;
     let cfg: AuditConfig =
         serde_json::from_value(value.clone()).map_err(|e| invalid(e.to_string()))?;
     for (name, t) in [
@@ -1762,6 +1804,11 @@ fn load_config(explicit: Option<&Path>) -> Result<AuditConfig, CliErr> {
     Ok(cfg)
 }
 
+/// Drops a leading UTF-8 byte order mark (written by some Windows editors and PowerShell).
+fn strip_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{feff}').unwrap_or(raw)
+}
+
 /// Similarity thresholds are fractions; anything else silently disables or floods a rule.
 fn validate_threshold(name: &str, value: f32) -> Result<(), String> {
     if (0.0..=1.0).contains(&value) {
@@ -1769,6 +1816,18 @@ fn validate_threshold(name: &str, value: f32) -> Result<(), String> {
     } else {
         Err(format!("{name} must be between 0.0 and 1.0, got {value}"))
     }
+}
+
+fn unknown_rule_warning(label: &str, code: &str, known: &[&str]) -> Option<String> {
+    if known.contains(&code) {
+        return None;
+    }
+    let upper = code.to_ascii_uppercase();
+    Some(if known.contains(&upper.as_str()) {
+        format!("{label} `{code}` matches no rule (codes are upper-case: `{upper}`)")
+    } else {
+        format!("{label} `{code}` matches no rule (see `mcp-vol rules`)")
+    })
 }
 
 /// Unknown keys and unknown `disabled_rules` codes in a `.mcp-vol.json` document.
@@ -1801,17 +1860,9 @@ fn config_warnings(value: &serde_json::Value) -> Vec<String> {
         .get("disabled_rules")
         .and_then(serde_json::Value::as_array);
     for code in disabled.into_iter().flatten().filter_map(|c| c.as_str()) {
-        if codes.contains(&code) {
-            continue;
+        if let Some(warning) = unknown_rule_warning("`disabled_rules` entry", code, &codes) {
+            warnings.push(warning);
         }
-        let upper = code.to_ascii_uppercase();
-        warnings.push(if codes.contains(&upper.as_str()) {
-            format!(
-                "`disabled_rules` entry `{code}` matches no rule (codes are upper-case: `{upper}`)"
-            )
-        } else {
-            format!("`disabled_rules` entry `{code}` matches no rule (see `mcp-vol rules`)")
-        });
     }
     warnings
 }

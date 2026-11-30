@@ -5,11 +5,24 @@ use crate::text::{
     char_trigrams, infer_polarity, jaccard_sets, tokenize_raw, tokenize_semantic, ActionPolarity,
 };
 
+/// One pairwise collision paired with the exact catalog indices of the two compared tools.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedCollision {
+    pub(crate) idx_a: usize,
+    pub(crate) idx_b: usize,
+    pub(crate) cheaper_idx: Option<usize>,
+    pub(crate) expensive_idx: Option<usize>,
+    pub(crate) pair: CollisionPair,
+}
+
 /// Result of running pairwise collision and shadowed-tool analysis over a [`Catalog`].
 #[derive(Debug, Clone)]
 pub(crate) struct CollisionAnalysis {
     /// All pairs with meaningful similarity (for sibling disambiguation & reporting).
     pub(crate) pairs: Vec<CollisionPair>,
+    /// Same pairs alongside exact catalog indices (`idx_a` matches `pair.tool_a`,
+    /// `idx_b` matches `pair.tool_b`), sorted identically to `pairs`.
+    pub(crate) indexed: Vec<IndexedCollision>,
 }
 
 /// Computes catalog-scoped TF-IDF cosine, name similarity, parameter overlap, and TDQS
@@ -22,7 +35,10 @@ pub(crate) fn analyze_collisions(
     let tools = catalog.tools();
     let n = tools.len();
     if n < 2 {
-        return CollisionAnalysis { pairs: Vec::new() };
+        return CollisionAnalysis {
+            pairs: Vec::new(),
+            indexed: Vec::new(),
+        };
     }
 
     // Build per-tool semantic token bags and document frequencies for catalog-scoped TF-IDF.
@@ -92,7 +108,7 @@ pub(crate) fn analyze_collisions(
         })
         .collect();
 
-    let mut pairs = Vec::new();
+    let mut indexed = Vec::new();
     for i in 0..n {
         for j in (i + 1)..n {
             let a = &tools[i];
@@ -137,52 +153,57 @@ pub(crate) fn analyze_collisions(
             let intent_sim = (0.40 * name_sim + 0.60 * desc_sim).max(composite);
 
             // TDQS deterministic shadowing prefilter: expensive >= 2 * cheap && expensive - cheap >= 4
-            let (shadowing_risk, cheaper_tool, expensive_tool) =
+            let (shadowing_risk, cheaper_idx, expensive_idx) =
                 if opposite_polarity || create_vs_delete {
                     (false, None, None)
                 } else {
-                    detect_shadowing(
-                        a,
-                        costs[i],
-                        b,
-                        costs[j],
-                        intent_sim,
-                        shadow_similarity_threshold,
-                    )
+                    detect_shadowing(tools, &costs, i, j, intent_sim, shadow_similarity_threshold)
                 };
 
             if composite >= min_report_threshold || shadowing_risk || exact_dup {
                 let shared_terms = top_shared_terms(&doc_term_counts[i], &doc_term_counts[j], &idf);
-                let (tool_a, tool_b) = if a.name <= b.name {
-                    (a.name.clone(), b.name.clone())
+                let (idx_a, tool_a, idx_b, tool_b) = if a.name <= b.name {
+                    (i, a.name.clone(), j, b.name.clone())
                 } else {
-                    (b.name.clone(), a.name.clone())
+                    (j, b.name.clone(), i, a.name.clone())
                 };
-                pairs.push(CollisionPair {
-                    tool_a,
-                    tool_b,
-                    score: round4(composite.clamp(0.0, 1.0)),
-                    name_similarity: round4(name_sim.clamp(0.0, 1.0)),
-                    description_similarity: round4(desc_sim.clamp(0.0, 1.0)),
-                    param_overlap: round4(param_sim.clamp(0.0, 1.0)),
-                    shared_terms,
-                    shadowing_risk,
-                    cheaper_tool,
-                    expensive_tool,
+                let cheaper_tool = cheaper_idx.map(|idx| tools[idx].name.clone());
+                let expensive_tool = expensive_idx.map(|idx| tools[idx].name.clone());
+                indexed.push(IndexedCollision {
+                    idx_a,
+                    idx_b,
+                    cheaper_idx,
+                    expensive_idx,
+                    pair: CollisionPair {
+                        tool_a,
+                        tool_b,
+                        score: round4(composite.clamp(0.0, 1.0)),
+                        name_similarity: round4(name_sim.clamp(0.0, 1.0)),
+                        description_similarity: round4(desc_sim.clamp(0.0, 1.0)),
+                        param_overlap: round4(param_sim.clamp(0.0, 1.0)),
+                        shared_terms,
+                        shadowing_risk,
+                        cheaper_tool,
+                        expensive_tool,
+                    },
                 });
             }
         }
     }
 
-    // Deterministic descending sort by similarity score, then tool names.
-    pairs.sort_by(|x, y| {
-        y.score
-            .total_cmp(&x.score)
-            .then_with(|| x.tool_a.cmp(&y.tool_a))
-            .then_with(|| x.tool_b.cmp(&y.tool_b))
+    // Deterministic descending sort by similarity score, then tool names and indices.
+    indexed.sort_by(|x, y| {
+        y.pair
+            .score
+            .total_cmp(&x.pair.score)
+            .then_with(|| x.pair.tool_a.cmp(&y.pair.tool_a))
+            .then_with(|| x.pair.tool_b.cmp(&y.pair.tool_b))
+            .then_with(|| x.idx_a.cmp(&y.idx_a))
+            .then_with(|| x.idx_b.cmp(&y.idx_b))
     });
+    let pairs = indexed.iter().map(|c| c.pair.clone()).collect();
 
-    CollisionAnalysis { pairs }
+    CollisionAnalysis { pairs, indexed }
 }
 
 fn cosine_similarity(a: &(BTreeMap<String, f32>, f32), b: &(BTreeMap<String, f32>, f32)) -> f32 {
@@ -213,21 +234,23 @@ fn top_shared_terms(
 }
 
 fn detect_shadowing(
-    a: &ToolSpec,
-    cost_a: usize,
-    b: &ToolSpec,
-    cost_b: usize,
+    tools: &[ToolSpec],
+    costs: &[usize],
+    i: usize,
+    j: usize,
     similarity: f32,
     similarity_threshold: f32,
-) -> (bool, Option<String>, Option<String>) {
+) -> (bool, Option<usize>, Option<usize>) {
+    let (a, b) = (&tools[i], &tools[j]);
     if similarity < similarity_threshold || a.name == b.name {
         return (false, None, None);
     }
-    let (cheap, cheap_cost, expensive, expensive_cost) = if cost_a <= cost_b {
-        (a, cost_a, b, cost_b)
-    } else {
-        (b, cost_b, a, cost_a)
-    };
+    let (cheap_idx, cheap, cheap_cost, expensive_idx, expensive, expensive_cost) =
+        if costs[i] <= costs[j] {
+            (i, a, costs[i], j, b, costs[j])
+        } else {
+            (j, b, costs[j], i, a, costs[i])
+        };
 
     let asymmetric =
         expensive_cost >= 2 * cheap_cost && expensive_cost.saturating_sub(cheap_cost) >= 4;
@@ -245,5 +268,5 @@ fn detect_shadowing(
         return (false, None, None);
     }
 
-    (true, Some(cheap.name.clone()), Some(expensive.name.clone()))
+    (true, Some(cheap_idx), Some(expensive_idx))
 }

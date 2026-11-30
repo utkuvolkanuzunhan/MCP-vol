@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::collision::analyze_collisions;
+use crate::collision::{analyze_collisions, IndexedCollision};
 use crate::model::{
     round2, round4, AuditDiff, AuditReport, AuditSummary, Catalog, Dimension, Finding, Severity,
     Tier, ToolScore, SCHEMA_VERSION,
@@ -159,6 +159,13 @@ impl Auditor {
     /// detection, token cost estimation, and TDQS-aligned 1.0–5.0 dimension scoring on `catalog`.
     #[must_use]
     pub fn audit(&self, catalog: &Catalog) -> AuditReport {
+        self.audit_with_collisions(catalog).0
+    }
+
+    pub(crate) fn audit_with_collisions(
+        &self,
+        catalog: &Catalog,
+    ) -> (AuditReport, Vec<IndexedCollision>) {
         let report_floor = self
             .config
             .sibling_disambiguation_threshold
@@ -170,22 +177,24 @@ impl Auditor {
             self.config.shadow_similarity_threshold,
         );
 
-        let mut findings = evaluate_rules(catalog, &collision_analysis.pairs, &self.config);
-        for finding in &mut findings {
-            if let Some(tool) = catalog.get(&finding.tool) {
-                if finding.source_location.is_none() {
-                    finding.source_location = tool.source_location.clone();
+        let mut indexed_findings =
+            evaluate_rules(catalog, &collision_analysis.indexed, &self.config);
+        for entry in &mut indexed_findings {
+            if let Some(tool) = entry.tool_idx.and_then(|i| catalog.tools().get(i)) {
+                if entry.finding.source_location.is_none() {
+                    entry.finding.source_location = tool.source_location.clone();
                 }
-                if finding.source_server.is_none() {
-                    finding.source_server = tool.source_server.clone();
+                if entry.finding.source_server.is_none() {
+                    entry.finding.source_server = tool.source_server.clone();
                 }
             }
         }
 
         let mut tool_scores = Vec::with_capacity(catalog.len());
         let mut tool_fingerprints = BTreeMap::new();
+        let mut tool_order = Vec::with_capacity(catalog.len());
 
-        for tool in catalog.tools() {
+        for (idx, tool) in catalog.tools().iter().enumerate() {
             // Duplicate names (a VOL017 defect) each keep a fingerprint: `name`, `name#2`, ...
             let mut fp_key = tool.name.clone();
             let mut copy = 1;
@@ -193,6 +202,7 @@ impl Auditor {
                 copy += 1;
                 fp_key = format!("{}#{copy}", tool.name);
             }
+            tool_order.push(fp_key.clone());
             tool_fingerprints.insert(fp_key, tool.fingerprint());
 
             let mut dims: BTreeMap<Dimension, f32> =
@@ -203,10 +213,10 @@ impl Auditor {
             let mut hard_cap_purpose = false;
             let mut hard_cap_behavior = false;
 
-            for f in &findings {
-                let affects_tool = f.tool == tool.name
-                    || (f.code == "VOL014"
-                        && f.related_tool.as_deref() == Some(tool.name.as_str()));
+            for entry in &indexed_findings {
+                let f = &entry.finding;
+                let affects_tool = entry.tool_idx == Some(idx)
+                    || (f.code == "VOL014" && entry.related_idx == Some(idx));
                 if !affects_tool {
                     continue;
                 }
@@ -263,6 +273,8 @@ impl Auditor {
                 info_count: infos,
             });
         }
+
+        let findings: Vec<Finding> = indexed_findings.into_iter().map(|e| e.finding).collect();
 
         tool_scores.sort_by(|a, b| a.tool.cmp(&b.tool));
 
@@ -342,7 +354,7 @@ impl Auditor {
             Some(min_sev) => !findings.iter().any(|f| f.severity >= min_sev),
         };
 
-        AuditReport {
+        let report = AuditReport {
             schema_version: SCHEMA_VERSION.into(),
             summary: AuditSummary {
                 passed,
@@ -365,7 +377,9 @@ impl Auditor {
             findings,
             collisions: collision_analysis.pairs,
             tool_fingerprints,
-        }
+            tool_order,
+        };
+        (report, collision_analysis.indexed)
     }
 }
 
@@ -477,8 +491,38 @@ pub fn diff_reports(baseline: &AuditReport, current: &AuditReport) -> AuditDiff 
     let error_delta = current.summary.error_count as i64 - baseline.summary.error_count as i64;
     let warning_delta =
         current.summary.warning_count as i64 - baseline.summary.warning_count as i64;
-    let cache_busting_change =
-        !added_tools.is_empty() || !removed_tools.is_empty() || !modified_tools.is_empty();
+    let base_order: BTreeSet<&str> = baseline.tool_order.iter().map(String::as_str).collect();
+    let curr_order: BTreeSet<&str> = current.tool_order.iter().map(String::as_str).collect();
+    let base_common: Vec<&str> = baseline
+        .tool_order
+        .iter()
+        .map(String::as_str)
+        .filter(|name| curr_order.contains(*name))
+        .collect();
+    let curr_common: Vec<&str> = current
+        .tool_order
+        .iter()
+        .map(String::as_str)
+        .filter(|name| base_order.contains(*name))
+        .collect();
+    let mut reordered_tools: Vec<String> = if !base_common.is_empty() && base_common != curr_common
+    {
+        base_common
+            .iter()
+            .zip(curr_common.iter())
+            .filter(|(b, c)| b != c)
+            .flat_map(|(b, c)| [(*b).to_string(), (*c).to_string()])
+            .collect()
+    } else {
+        Vec::new()
+    };
+    reordered_tools.sort();
+    reordered_tools.dedup();
+
+    let cache_busting_change = !added_tools.is_empty()
+        || !removed_tools.is_empty()
+        || !modified_tools.is_empty()
+        || !reordered_tools.is_empty();
     let has_new_error = new_findings.iter().any(|f| f.severity == Severity::Error);
     let regressed = score_delta < -0.001 || error_delta > 0 || has_new_error;
 
@@ -494,6 +538,7 @@ pub fn diff_reports(baseline: &AuditReport, current: &AuditReport) -> AuditDiff 
         added_tools,
         removed_tools,
         modified_tools,
+        reordered_tools,
         cache_busting_change,
         regressed,
     }

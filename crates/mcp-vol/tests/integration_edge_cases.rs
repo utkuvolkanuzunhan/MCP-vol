@@ -1250,11 +1250,20 @@ fn patch_sets_apply_with_a_standard_rfc6902_applier_and_match_apply_patches() {
         }
 
         let via_rfc6902 = Catalog::from_mcp_json(&doc.to_string()).unwrap();
-        let (via_apply, _) = mcp_vol::apply_patches(
+        let (via_apply, applied) = mcp_vol::apply_patches(
             &catalog,
             &AuditConfig::default(),
             mcp_vol::PatchConfidence::Medium,
         );
+        // `apply_patches` skips patches that would make the whole catalog audit worse (audit
+        // finding O1), so the two may differ only when applying everything is in fact worse.
+        let all = Auditor::default().audit(&via_rfc6902).summary;
+        if all.error_count > applied.errors_before || all.overall_score < applied.score_before {
+            assert!(applied.skipped_patch_count > 0, "{}", path.display());
+            assert!(applied.errors_after <= applied.errors_before);
+            assert!(applied.score_after >= applied.score_before);
+            continue;
+        }
         assert_eq!(
             serde_json::to_value(via_rfc6902.tools()).unwrap(),
             serde_json::to_value(via_apply.tools()).unwrap(),
