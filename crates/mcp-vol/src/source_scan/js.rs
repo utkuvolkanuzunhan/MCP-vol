@@ -127,13 +127,13 @@ pub(crate) fn scan(file_path: &str, src: &str, globals: &Symbols) -> Vec<ToolSpe
         while let Some(rel) = masked[from..].find(key) {
             let pos = from + rel;
             from = pos + key.len();
-            if !is_object_key_at(&masked, pos, key.len()) {
+            if !is_object_key_at(&masked, pos, key.len(), &in_literal) {
                 continue;
             }
             if claimed.iter().any(|(a, b)| *a < pos && pos < *b) {
                 continue;
             }
-            let Some(obj_start) = enclosing_object_start(&masked, pos) else {
+            let Some(obj_start) = enclosing_object_start(&masked, pos, &in_literal) else {
                 continue;
             };
             let Some(obj_end) = find_balanced(&masked, obj_start, b'{', b'}') else {
@@ -258,14 +258,16 @@ impl Eval<'_> {
         if name.trim().is_empty() {
             return None;
         }
+        let schema_key = if lookup(entries, "inputSchema").is_some() {
+            "inputSchema"
+        } else if lookup(entries, "input_schema").is_some() {
+            "input_schema"
+        } else {
+            return None;
+        };
         let mut d = Draft {
             name,
             ..Draft::default()
-        };
-        let schema_key = if lookup(entries, "inputSchema").is_some() {
-            "inputSchema"
-        } else {
-            "input_schema"
         };
         self.apply_config(&mut d, entries, schema_key);
         Some(d)
@@ -335,8 +337,11 @@ impl Eval<'_> {
     }
 
     fn is_stringish(&self, expr: &str) -> bool {
-        let e = strip_parens(expr.trim());
+        let e = strip_parens(strip_type_suffix(expr.trim()));
         if e.starts_with(['"', '\'', '`']) {
+            return true;
+        }
+        if matches!(split_trailing_call(e), Some((_, "join", _))) {
             return true;
         }
         self.string(e, 0).is_some()
@@ -417,24 +422,30 @@ impl Eval<'_> {
             }
             return Some(out);
         }
-        // `[...].join(sep)` and `"...".trim()`.
-        let segs = split_chain(e);
-        if segs.len() >= 2 {
-            let (last_name, last_args) = segs[segs.len() - 1];
-            // `last_name` is a sub-slice of `e`: everything before it, minus the dot.
-            let name_at = last_name.as_ptr() as usize - e.as_ptr() as usize;
-            let base = e[..name_at].trim_end().trim_end_matches(['.', '?']);
-            match (last_name, last_args) {
-                ("join", Some(sep)) => {
-                    let sep = self.string(sep, depth + 1).unwrap_or_else(|| ",".into());
-                    let items = self.array_items(base, depth + 1)?;
-                    let strs: Vec<String> = items
-                        .iter()
-                        .filter_map(|i| self.string(i, depth + 1))
+        // `[...].join(sep)` and `"...".trim()` (including literal and chained receivers).
+        if let Some((base, method, raw_args)) = split_trailing_call(e) {
+            match method {
+                "join" => {
+                    let sep_args: Vec<&str> = split_top_level_args(raw_args)
+                        .into_iter()
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty())
                         .collect();
+                    let sep = match sep_args.as_slice() {
+                        [] | ["undefined"] => ",".to_string(),
+                        [arg] => self.string(arg, depth + 1)?,
+                        _ => return None,
+                    };
+                    let items = self.array_items(base, depth + 1)?;
+                    let strs = items
+                        .iter()
+                        .map(|i| self.interpolated(i, depth + 1))
+                        .collect::<Option<Vec<String>>>()?;
                     return (!strs.is_empty()).then(|| strs.join(&sep));
                 }
-                ("trim", Some("")) => return self.string(base, depth + 1).map(|s| s.trim().into()),
+                "trim" if raw_args.trim().is_empty() => {
+                    return self.string(base, depth + 1).map(|s| s.trim().into());
+                }
                 _ => {}
             }
         }
@@ -1246,8 +1257,14 @@ fn literal_bytes(masked: &str) -> Vec<bool> {
                 continue;
             }
             b'`' => {
+                let stack_before = template_stack.len();
                 let end = skip_template(bytes, i + 1, &mut template_stack, brace_depth);
                 mark(&mut out, i, end);
+                if template_stack.len() > stack_before && end < bytes.len() {
+                    // Mark `${`'s `{` alongside its closing `}` so backward bracket scans
+                    // treat template interpolations symmetrically.
+                    out[end] = true;
+                }
                 i = end;
                 continue;
             }
@@ -1256,8 +1273,12 @@ fn literal_bytes(masked: &str) -> Vec<bool> {
                 if template_stack.last() == Some(&brace_depth) {
                     template_stack.pop();
                     brace_depth = brace_depth.saturating_sub(1);
+                    let stack_before = template_stack.len();
                     let end = skip_template(bytes, i + 1, &mut template_stack, brace_depth);
                     mark(&mut out, i, end);
+                    if template_stack.len() > stack_before && end < bytes.len() {
+                        out[end] = true;
+                    }
                     i = end;
                     continue;
                 }
@@ -1564,32 +1585,112 @@ fn split_chain(e: &str) -> Vec<(&str, Option<&str>)> {
     }
 }
 
-/// `true` when `src[pos..pos+len]` is used as an object key (`key:`), not a value.
-fn is_object_key_at(src: &str, pos: usize, len: usize) -> bool {
-    let bytes = src.as_bytes();
-    if pos > 0 {
-        let prev = bytes[pos - 1];
-        if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.' || prev == b'$' {
-            return false;
+/// Splits a trailing `.method(args)` (or `?.method(args)`) call from an expression whose
+/// receiver may be any expression, including `[...]` or a string/template literal.
+fn split_trailing_call(e: &str) -> Option<(&str, &str, &str)> {
+    let bytes = e.as_bytes();
+    let mut depth = 0i32;
+    let mut last_dot = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                i = skip_simple_string(bytes, i);
+                continue;
+            }
+            b'`' => {
+                i = template_end(&e[i..]).map_or(bytes.len(), |end| i + end + 1);
+                continue;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'.' if depth == 0 => last_dot = Some(i),
+            _ => {}
         }
+        i += 1;
     }
-    let mut j = pos + len;
-    if matches!(bytes.get(j), Some(b'"' | b'\'')) {
-        j += 1;
+    let dot = last_dot?;
+    let base_end = if dot > 0 && bytes[dot - 1] == b'?' && (dot < 2 || bytes[dot - 2] != b'?') {
+        dot - 1
+    } else {
+        dot
+    };
+    let base = e[..base_end].trim_end();
+    if base.is_empty() {
+        return None;
     }
-    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-        j += 1;
+    let after_dot = e[dot + 1..].trim_start();
+    let name_end = after_dot
+        .bytes()
+        .take_while(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        .count();
+    let name = &after_dot[..name_end];
+    if !is_ident(name) {
+        return None;
     }
-    bytes.get(j) == Some(&b':')
+    let rest = after_dot[name_end..].trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let close = find_balanced(rest, 0, b'(', b')')?;
+    if close != rest.len() - 1 {
+        return None;
+    }
+    Some((base, name, &rest[1..close]))
 }
 
-/// Walks back from `pos` to the `{` that opens the object literal containing it.
-fn enclosing_object_start(src: &str, pos: usize) -> Option<usize> {
+/// `true` when `src[pos..pos+len]` is an object literal key (`key:` or `"key":`) in code,
+/// not text inside a string or template literal.
+fn is_object_key_at(src: &str, pos: usize, len: usize, in_literal: &[bool]) -> bool {
+    let bytes = src.as_bytes();
+    let (key_start, after_key) = if in_literal.get(pos).copied().unwrap_or(false) {
+        // Quoted object key (`"inputSchema":` / `'inputSchema':`): matching quotes must
+        // wrap only the key itself, with surrounding syntax outside any string literal.
+        if pos == 0 {
+            return false;
+        }
+        let q = bytes[pos - 1];
+        if !matches!(q, b'"' | b'\'') || bytes.get(pos + len) != Some(&q) {
+            return false;
+        }
+        (pos - 1, pos + len + 1)
+    } else {
+        if pos > 0 {
+            let prev = bytes[pos - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.' || prev == b'$' {
+                return false;
+            }
+        }
+        (pos, pos + len)
+    };
+    let mut prev = key_start;
+    while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+        prev -= 1;
+    }
+    if prev == 0
+        || in_literal.get(prev - 1).copied().unwrap_or(false)
+        || !matches!(bytes[prev - 1], b'{' | b',')
+    {
+        return false;
+    }
+    let mut j = after_key;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    bytes.get(j) == Some(&b':') && !in_literal.get(j).copied().unwrap_or(false)
+}
+
+/// Walks back from `pos` to the `{` that opens the object literal containing it,
+/// ignoring delimiters inside string and template literals.
+fn enclosing_object_start(src: &str, pos: usize, in_literal: &[bool]) -> Option<usize> {
     let bytes = src.as_bytes();
     let mut depth = 0i32;
     let mut i = pos;
     while i > 0 {
         i -= 1;
+        if in_literal.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         match bytes[i] {
             b'}' | b')' | b']' => depth += 1,
             b'(' | b'[' => {

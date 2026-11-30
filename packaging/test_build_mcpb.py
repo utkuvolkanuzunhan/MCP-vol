@@ -60,6 +60,8 @@ class ManifestTest(unittest.TestCase):
 
     def test_tools_match_mcp_server(self):
         src = (mb.ROOT / "crates" / "mcp-vol-cli" / "src" / "mcp_server.rs").read_text(encoding="utf-8")
+        # Catalog fixtures in the unit tests are not served tools.
+        src = src.split("#[cfg(test)]", 1)[0]
         served = set(re.findall(r'"name":\s*"([a-z_]+)"', src)) - {"mcp-vol"}
         self.assertEqual({name for name, _ in mb.TOOLS}, served)
 
