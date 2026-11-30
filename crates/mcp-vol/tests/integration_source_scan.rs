@@ -709,9 +709,14 @@ def get_status() -> str:
 fn scanned_directory_prefix_is_kept_in_source_locations() {
     // `scan <dir>` reports paths as `<dir>/<file>`, like `scan <dir>/<file>` does, so SARIF
     // URIs resolve from the repository root in CI.
+    // The fixture path is absolute but below the working directory, so it is reported
+    // relative to it (audit finding O3).
     let dir = fixture("rust");
+    let cwd = std::env::current_dir().expect("cwd");
+    let relative = dir.strip_prefix(&cwd).expect("fixture is below the cwd");
     let report = scan_path(&dir).expect("fixture scans");
-    let expected_prefix = format!("{}/", dir.to_string_lossy().replace('\\', "/"));
+    let expected_prefix = format!("{}/", relative.to_string_lossy().replace('\\', "/"));
+    assert!(!report.tools.is_empty());
     for tool in &report.tools {
         let file = &tool.source_location.as_ref().expect("location").file;
         assert!(
