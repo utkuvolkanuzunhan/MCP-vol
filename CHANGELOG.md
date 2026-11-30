@@ -7,12 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- **`--stdio` on Windows:** backslashes are path separators there, so they are kept unquoted (`C:\tools\server.exe`, `\\host\share`) and only escape a quote character. Unix keeps `sh` rules.
-
-### Changed
-- CI now checks the documented minimum Rust versions (library 1.82, CLI 1.85, `rmcp` feature 1.88) and runs the test suite and stdio self-audit on Windows and macOS, matching the platforms release binaries ship for.
-
 ## [0.2.0] - 2026-11-30
 
 ### Upgrading from 0.1
@@ -47,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release binaries are stripped with thin LTO (about 20% smaller), and the Windows binary statically links the C runtime (no Visual C++ redistributable needed). Each Unix binary self-audits over stdio before it is packaged.
 - `SourceLanguage` is now `#[non_exhaustive]` so future scanner languages are not breaking changes.
 - `--stdio` and `--http` share one pagination loop (`pagination.rs`). A repeated cursor, a non-string `nextCursor`, or more than 100 pages now fails with an actionable error instead of silently auditing a truncated catalog.
+- CI now checks the documented minimum Rust versions (library 1.82, CLI 1.85, `rmcp` feature 1.88) and runs the test suite and stdio self-audit on Windows and macOS, matching the platforms release binaries ship for.
 
 ### Fixed
 - **`fix --write` keeps your formatting:** only the changed values are spliced into the file, so a one-hint fix is a one-line diff. Before, the whole file was re-serialized with every object's keys sorted alphabetically. The write is now atomic (temp file + rename, permissions kept), a file with nothing to fix is left byte-for-byte untouched, and a UTF-8 byte order mark and compact layout survive.
@@ -78,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Closed stdout pipe:** `mcp-vol check big.json --format text | head -n 2` panicked with "Broken pipe" once the output passed the pipe buffer. The CLI now exits quietly with status 141 (as if killed by `SIGPIPE`).
 - `--http` refuses responses larger than 64 MiB instead of buffering without limit.
 - `VOL006` fix hints name the wire fields (`annotations.readOnlyHint`, `destructiveHint`) instead of Rust-only `Some(...)` syntax, so they read correctly for TypeScript, Python, and Go servers.
+- **`--stdio` on Windows:** backslashes are path separators there, so they are kept unquoted (`C:\tools\server.exe`, `\\host\share`) and only escape a quote character. Unix keeps `sh` rules.
 
 ### Known limitations
 - TypeScript/Python values built at runtime (a call into an unscanned package, a loop) stay unknown: they are listed in `unresolved` and not reported. Use `mcp-vol check --stdio` for a full audit of such servers.
