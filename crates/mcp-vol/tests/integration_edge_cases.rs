@@ -1258,7 +1258,8 @@ fn patch_sets_apply_with_a_standard_rfc6902_applier_and_match_apply_patches() {
         // `apply_patches` skips patches that would make the whole catalog audit worse (audit
         // finding O1), so the two may differ only when applying everything is in fact worse.
         let all = Auditor::default().audit(&via_rfc6902).summary;
-        if all.error_count > applied.errors_before || all.overall_score < applied.score_before {
+        let before = &report.summary;
+        if all.error_count > before.error_count || all.overall_score < before.overall_score {
             assert!(applied.skipped_patch_count > 0, "{}", path.display());
             assert!(applied.errors_after <= applied.errors_before);
             assert!(applied.score_after >= applied.score_before);
