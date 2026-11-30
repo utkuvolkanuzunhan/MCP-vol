@@ -7,6 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -212,9 +213,20 @@ enum Style {
 }
 
 /// Serves `connections` requests; returns every request head it saw.
-fn spawn_mock(style: Style, connections: usize) -> (String, thread::JoinHandle<Vec<String>>) {
+///
+/// The receiver yields the instant the first connection was accepted, so timing assertions
+/// measure the client's HTTP work and not process start-up on a loaded machine.
+fn spawn_mock(
+    style: Style,
+    connections: usize,
+) -> (
+    String,
+    thread::JoinHandle<Vec<String>>,
+    mpsc::Receiver<Instant>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let (first_accept, first_accept_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         let mut heads = Vec::new();
         let mut open = Vec::new();
@@ -222,6 +234,9 @@ fn spawn_mock(style: Style, connections: usize) -> (String, thread::JoinHandle<V
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
+            if heads.is_empty() && open.is_empty() {
+                let _ = first_accept.send(Instant::now());
+            }
             let Some((head, body)) = read_request(&mut stream) else {
                 break;
             };
@@ -269,19 +284,26 @@ fn spawn_mock(style: Style, connections: usize) -> (String, thread::JoinHandle<V
         drop(open);
         heads
     });
-    (url, handle)
+    (url, handle, first_accept_rx)
+}
+
+/// Time from the mock's first accepted connection to `finished`.
+fn since_first_accept(first_accept: &mpsc::Receiver<Instant>, finished: Instant) -> Duration {
+    let first = first_accept
+        .recv_timeout(Duration::ZERO)
+        .expect("the client never connected to the mock server");
+    finished.saturating_duration_since(first)
 }
 
 #[test]
 fn http_responses_complete_without_waiting_for_the_server_to_close() {
     for style in [Style::KeepAliveJson, Style::OpenSse] {
-        let (url, server) = spawn_mock(style, 3);
-        let started = Instant::now();
+        let (url, server, first_accept) = spawn_mock(style, 3);
         let out = Command::new(bin())
             .args(["check", "--http", &url, "--timeout-secs", "8"])
             .output()
             .unwrap();
-        let elapsed = started.elapsed();
+        let elapsed = since_first_accept(&first_accept, Instant::now());
         assert!(
             out.status.success(),
             "stdout={} stderr={}",
@@ -296,13 +318,12 @@ fn http_responses_complete_without_waiting_for_the_server_to_close() {
 
 #[test]
 fn http_timeout_is_a_wall_clock_deadline() {
-    let (url, _server) = spawn_mock(Style::TrickleForever, 1);
-    let started = Instant::now();
+    let (url, _server, first_accept) = spawn_mock(Style::TrickleForever, 1);
     let out = Command::new(bin())
         .args(["check", "--http", &url, "--timeout-secs", "2"])
         .output()
         .unwrap();
-    let elapsed = started.elapsed();
+    let elapsed = since_first_accept(&first_accept, Instant::now());
     assert_eq!(out.status.code(), Some(2));
     assert!(
         elapsed < Duration::from_secs(6),
@@ -314,7 +335,7 @@ fn http_timeout_is_a_wall_clock_deadline() {
 
 #[test]
 fn http_sends_the_negotiated_protocol_version_after_initialize() {
-    let (url, server) = spawn_mock(Style::KeepAliveJson, 3);
+    let (url, server, _) = spawn_mock(Style::KeepAliveJson, 3);
     let out = Command::new(bin())
         .args(["check", "--http", &url])
         .output()
@@ -359,7 +380,7 @@ fn compose_refuses_to_send_auth_headers_to_several_http_origins() {
 
 #[test]
 fn compose_still_sends_headers_when_all_http_servers_share_one_origin() {
-    let (url, server) = spawn_mock(Style::KeepAliveJson, 3);
+    let (url, server, _) = spawn_mock(Style::KeepAliveJson, 3);
     let dir = temp_dir("compose-one-origin");
     fs::write(dir.join("local.json"), CLEAN_TOOLS).unwrap();
     let remote = format!("remote={url}");
