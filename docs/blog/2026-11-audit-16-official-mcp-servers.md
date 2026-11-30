@@ -54,7 +54,7 @@ Real agents rarely run one MCP server. So we composed realistic stacks with `mcp
 
 ## Result 4: The context bill adds up
 
-All 115 tools merged come to **~15,130 tokens**. That is roughly **$9.08 per 200-turn session uncached**, or about **$0.95 with stable prompt caching**. The merged catalog scores **3.47 / 5.00 (Tier C)**, with 47 errors, 301 warnings, 9 info findings, and 10 critical `VOL014` collisions.
+All 115 tools merged come to **~15,130 tokens**. That is roughly **$9.08 per 200-turn session uncached**, or about **$0.95 with stable prompt caching**. The merged catalog scores **3.47 / 5.00 (Tier C)**, with 47 errors, 301 warnings, 12 info findings, and 10 critical `VOL014` collisions.
 
 Prompt caching only helps if the tool payload stays byte-stable between turns, which is why `mcp-vol diff` flags schema mutations that would bust the cache.
 
@@ -62,7 +62,7 @@ Prompt caching only helps if the tool payload stays byte-stable between turns, w
 
 A linter is only useful if it stays quiet when things are fine. The structural and security rules `VOL019`–`VOL023` (hidden zero-width/BiDi Unicode, coercive XML/HTML instructions, broken root schemas and `$ref`s, unsatisfiable constraints, placeholder or copy-pasted descriptions, excessive schema complexity) produced **0 findings across all 115 official tools**.
 
-`VOL024` (info level) flagged exactly 9 action tools whose descriptions declare neither an `outputSchema` nor a return contract, such as `puppeteer_click`, `git_reset`, and `maps_reverse_geocode`.
+`VOL024` (info level) flagged exactly 12 action tools whose descriptions declare neither an `outputSchema` nor a return contract, such as `puppeteer_click`, `git_reset`, and `maps_reverse_geocode`.
 
 ## Routing: can plain BM25 pick the right tool?
 

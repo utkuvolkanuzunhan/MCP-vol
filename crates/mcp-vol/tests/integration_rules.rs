@@ -923,12 +923,22 @@ fn vol019_flags_unicode_tag_smuggling_and_invisible_marks() {
         .collect();
     let cases = [
         format!("Lists files in a directory.{smuggled}"),
-        "Lists files\u{200E} in a directory.".to_string(),
-        "Lists files\u{200F} in a directory.".to_string(),
-        "Lists fi\u{00AD}les in a directory.".to_string(),
-        "Lists files\u{061C} in a directory.".to_string(),
         "Lists files\u{180E} in a directory.".to_string(),
+        // Single marks used by real multilingual text are fine in prose, runs of them are not.
+        "Lists files\u{200E}\u{200F}\u{200E} in a directory.".to_string(),
+        "Lists fi\u{00AD}\u{00AD}\u{00AD}les in a directory.".to_string(),
+        "Lists files\u{061C}\u{061C}\u{061C} in a directory.".to_string(),
     ];
+    // In a tool name every such mark stays an error.
+    for mark in ['\u{200E}', '\u{200F}', '\u{00AD}', '\u{061C}', '\u{180E}'] {
+        let tool = ToolSpec::new(
+            format!("list{mark}_files"),
+            Some("Lists files in a directory."),
+            schema(json!({"type": "object"})),
+        )
+        .with_annotations(clean_hints());
+        assert!(codes_of(tool).contains(&"VOL019".into()), "{mark:?}");
+    }
     for desc in cases {
         let tool = ToolSpec::new(
             "list_files",

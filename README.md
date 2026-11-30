@@ -89,11 +89,11 @@ Auditing all **16 official Model Context Protocol reference servers** ([`benchma
 | `filesystem` *(2026 ref)* | 16 | **4.58** | A | 4.33 | 3,391 | $2.03 | 0 | 18 | 0 | `VOL004` (13), `VOL015` (1), `VOL018` (3 unbounded lists) |
 | `memory` *(2026 ref)* | 9 | **4.47** | B | 4.18 | 1,819 | $1.09 | 0 | 13 | 0 | `VOL004` (6), `VOL008` (4), `VOL010` (3) |
 | `slack` | 8 | **4.21** | B | 3.95 | 780 | $0.47 | 0 | 21 | 0 | `VOL005` (`get_users` ↔ `get_user_profile`, sim `0.63`), `VOL011` (`timestamp`) |
-| `puppeteer` | 7 | **4.12** | B | 3.88 | 614 | $0.37 | 0 | 20 | 4 | `VOL007` (7), `VOL008` (4), `VOL011`, `VOL024` (4 opaque actions) |
+| `puppeteer` | 7 | **4.11** | B | 3.88 | 614 | $0.37 | 0 | 20 | 5 | `VOL007` (7), `VOL008` (4), `VOL011`, `VOL024` (5 opaque actions) |
 | `postgres` | 1 | **4.05** | B | 4.05 | 33 | $0.02 | **1** | 2 | 0 | **`VOL009`** (`sql` lacks description), `VOL007`, `VOL018` |
-| `google-maps` | 7 | **4.04** | B | 3.60 | 661 | $0.40 | **2** | 17 | 1 | **`VOL009`** nested `locations[].latitude/longitude`, `VOL018`, `VOL024` |
+| `google-maps` | 7 | **4.03** | B | 3.60 | 661 | $0.40 | **2** | 17 | 2 | **`VOL009`** nested `locations[].latitude/longitude`, `VOL018`, `VOL024` |
 | `git` *(2026 ref)* | 14 | **3.97** | B | 3.68 | 1,435 | $0.86 | **12** | 24 | 1 | **`VOL009`** (12 tools omit param descriptions), `VOL005`, `VOL024` |
-| `gitlab` | 9 | **3.87** | B | 3.68 | 1,017 | $0.61 | **7** | 23 | 2 | **`VOL009`** (7), `VOL007` (9), `VOL008` (5), `VOL024` (2) |
+| `gitlab` | 9 | **3.86** | B | 3.68 | 1,017 | $0.61 | **7** | 23 | 3 | **`VOL009`** (7), `VOL007` (9), `VOL008` (5), `VOL024` (3) |
 | `github` | 26 | **3.60** | B | **2.83** | 3,129 | $1.88 | **15** | 87 | 0 | **`VOL002`** (5 tautologies), **`VOL009`** (10), `VOL005` (12), `VOL015` (13) |
 
 > **Multi-server & scale highlights:**
