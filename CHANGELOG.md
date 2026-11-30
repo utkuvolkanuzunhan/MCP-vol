@@ -111,6 +111,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--header` errors never echo the argument (it is often a pasted secret), and the plain `http://` warning covers every custom header, not only `Authorization`.
 - `--stdio` answers server `ping` requests (and rejects other server requests with "method not found") instead of leaving them unanswered, and no longer gives up after 1000 log lines; only the deadline bounds the wait. A timeout on `npx` / `uvx` / `pipx` / `bunx` suggests `--timeout-secs 60` for the first download.
 - Playground: the shared-link `m` value is compared, not inserted into a CSS selector.
+- **Python scanner receivers and docstrings:** servers built via `FastMCP.from_*(...)`, factory functions, or `FastMCP` subclasses are kept instead of dropped (only known non-MCP constructors such as `Agent`/`Router`/`Blueprint` or `pydantic_ai`-only files are skipped), and assignments/imports inside strings or docstrings are ignored when collecting symbols.
+- **Python scanner f-strings:** static numeric and boolean constants now interpolate in f-strings (e.g. `f"Up to {MAX} rows"`). For exact values such as tool names, any unresolvable `{expr}` fails resolution instead of emitting a truncated name; for tool and parameter descriptions, f-strings with literal prose keep the text and leave unresolvable `{expr}` interpolations visible as written (e.g. `'{local_tz}'`), while prose-free dynamic f-strings (e.g. `f"{build_desc()}"`) become `unresolved` instead of triggering false `VOL001` errors.
+- **Python scanner parameters and `pydantic.Field`:** typed non-`Context` parameters named `context` or `ctx` (such as `context: str`) are no longer dropped, and module-qualified `pydantic.Field(...)` calls without a default remain required.
+- **Python scanner docs:** moved `mask_comments`'s misplaced doc comment off `string_bytes` back onto `mask_comments` in `source_scan/py.rs`.
 
 ### Known limitations
 - TypeScript/Python values built at runtime (a call into an unscanned package, a loop) stay unknown: they are listed in `unresolved` and not reported. Use `mcp-vol check --stdio` for a full audit of such servers.
