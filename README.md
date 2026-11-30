@@ -138,7 +138,7 @@ mcp-vol check --http http://127.0.0.1:8080/mcp --compact
 
 # Audit a multi-server agent stack (from files, stdio/HTTP, or claude_desktop_config.json / .mcp.json)
 mcp-vol compose --server github=github.json --server gitlab=gitlab.json --fail-on-duplicates --format markdown
-mcp-vol compose --mcp-config ~/.cursor/mcp.json --format text
+mcp-vol compose --mcp-config ~/.cursor/mcp.json --format text  # uses command/args/url; export each server's env vars first
 
 # Auto-apply deterministic mechanical RFC 6902 fixes (VOL006/007/016/017/018/020/021)
 mcp-vol fix examples/sample_tools.json --min-confidence medium --compact
@@ -169,7 +169,7 @@ Place a `.mcp-vol.json` in your repository root (see [`examples/mcp-vol.json`](e
 Downloads the prebuilt release binary in ~1 second (works natively in TypeScript, Python, Go, and Rust repos) with automatic `cargo install` fallback. Supports `scan:` (zero-build inline PR annotations), `stdio:`, `http:`, or `file:`:
 
 ```yaml
-- uses: utkuvolkanuzunhan/MCP-vol@v0.1.0
+- uses: utkuvolkanuzunhan/MCP-vol@v0.2.0
   with:
     scan: "./src"            # or stdio: "node dist/index.js" / http: "http://127.0.0.1:8080/mcp" / file: "tools.json"
     format: markdown
@@ -313,6 +313,8 @@ Using the badge in a public project? You can add it to [`USED_BY.md`](USED_BY.md
 | `VOL024` | Behavioral Transparency | `info` | `missing-return-contract` | Tool declares neither a typed `outputSchema` nor a prose return/output contract |
 
 Run `mcp-vol rules --format json` to inspect the full machine-readable rule registry.
+
+**A field that is open on purpose.** `VOL010` is a name heuristic (`warn`, never fails the default `--fail-on error` gate). When a closed-sounding parameter such as `provider` or `type` is deliberately free text, either give it a `pattern` that states the accepted shape (e.g. `^[a-z0-9_]+$`, which also tells the model what to send), or turn the rule off for the repository with `"disabled_rules": ["VOL010"]` in `.mcp-vol.json`. Rules are switched off per repository, not per field.
 
 ---
 

@@ -143,6 +143,8 @@ enum Commands {
         servers: Vec<String>,
 
         /// Path to a client MCP config (`claude_desktop_config.json`, `.mcp.json`, `.cursor/mcp.json`).
+        /// Only `command`/`args`/`url` are used; per-server `env`, `cwd`, and `headers` are not
+        /// applied (servers inherit this shell's environment) and `"disabled": true` servers are skipped.
         #[arg(long)]
         mcp_config: Option<PathBuf>,
 
@@ -606,6 +608,23 @@ impl CliErr {
     }
 }
 
+/// `println!` that exits quietly when stdout is closed early (e.g. `mcp-vol check ... | head`).
+///
+/// `println!` panics on `EPIPE`. Exit status 141 matches what a shell reports for a process
+/// killed by `SIGPIPE`, so `set -o pipefail` scripts still see the pipeline as interrupted.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        if let Err(e) = writeln!(stdout, $($arg)*).and_then(|()| stdout.flush()) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(141);
+            }
+            panic!("failed printing to stdout: {e}");
+        }
+    }};
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let json_errors = matches!(
@@ -669,6 +688,9 @@ fn main() -> ExitCode {
         }
     }
 }
+
+/// Hint for a server that fails to start from `--mcp-config`.
+const MCP_CONFIG_LAUNCH_HINT: &str = "`--mcp-config` applies only `command`/`args`/`url`: per-server `env`, `cwd`, and `headers` are not read, so export required variables (API keys) in this shell first, or audit the server alone with `--server name=stdio:<cmd>`.";
 
 fn configure_http(cli: &Cli) -> Result<(), CliErr> {
     let invalid = |e: String| {
@@ -772,7 +794,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                         "SourceScanReport serialization failed.",
                     )
                 })?;
-                println!("{out}");
+                outln!("{out}");
                 return Ok(ExitCode::SUCCESS);
             }
 
@@ -816,13 +838,17 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                     )
                 })?;
                 let cat = if let Some(cmd) = source.strip_prefix("stdio:") {
-                    load_catalog(None, Some(cmd), None, timeout)?
+                    load_catalog(None, Some(cmd), None, timeout)
                 } else if source.starts_with("http://") || source.starts_with("https://") {
-                    load_catalog(None, None, Some(source), timeout)?
+                    load_catalog(None, None, Some(source), timeout)
                 } else {
                     let p = PathBuf::from(source);
-                    load_catalog(Some(&p), None, None, timeout)?
-                };
+                    load_catalog(Some(&p), None, None, timeout)
+                }
+                .map_err(|e| CliErr {
+                    message: format!("server '{name}': {}", e.message),
+                    ..e
+                })?;
                 loaded_servers.push((name.to_string(), cat));
             }
 
@@ -843,12 +869,23 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 })?;
                 for launch in launches {
                     let cat = if let Some(cmd) = launch.stdio_command.as_deref() {
-                        load_catalog(None, Some(cmd), None, timeout)?
+                        load_catalog(None, Some(cmd), None, timeout)
                     } else if let Some(url) = launch.url.as_deref() {
-                        load_catalog(None, None, Some(url), timeout)?
+                        load_catalog(None, None, Some(url), timeout)
                     } else {
                         continue;
                     };
+                    // Name the server, and say what the config's launch block lacks here.
+                    let cat = cat.map_err(|e| CliErr {
+                        message: format!(
+                            "server '{}' from '{}': {}",
+                            launch.name,
+                            cfg_path.display(),
+                            e.message
+                        ),
+                        hint: MCP_CONFIG_LAUNCH_HINT,
+                        ..e
+                    })?;
                     loaded_servers.push((launch.name, cat));
                 }
             }
@@ -879,7 +916,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 EvalFormat::Text => report.to_text(),
                 EvalFormat::Markdown => report.to_markdown(),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
 
             if fail_on_duplicates && report.cross_server_exact_duplicates > 0 {
                 Ok(ExitCode::from(1))
@@ -915,7 +952,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 })?,
                 PlanFormat::Markdown => plan.to_markdown(),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -949,7 +986,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                     "PatchSet serialization failed.",
                 )
             })?;
-            println!("{rendered}");
+            outln!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -984,31 +1021,11 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             let (fixed_catalog, report) = apply_patches(&catalog, &cfg, min_confidence.into());
 
             if write {
-                let path = file.as_ref().expect("validated above");
-                let original = fs::read_to_string(path).map_err(|e| {
-                    CliErr::new(
-                        "IO_ERROR",
-                        format!("failed to re-read '{}': {e}", path.display()),
-                        "Verify the catalog file was not moved or deleted while fixing.",
-                    )
-                })?;
-                // Write back into the original document so envelopes, `_meta`, and vendor
-                // fields survive; only the fields a patch changed are replaced.
-                let serialized = write_back::merge_fixed_tools(&original, &catalog, &fixed_catalog)
-                    .map_err(|e| {
-                        CliErr::new(
-                            "SERIALIZE_ERROR",
-                            e,
-                            "Fixed catalog serialization failed; the file was not modified.",
-                        )
-                    })?;
-                fs::write(path, serialized).map_err(|e| {
-                    CliErr::new(
-                        "IO_ERROR",
-                        format!("failed to write '{}': {e}", path.display()),
-                        "Verify write permissions on the target catalog JSON file.",
-                    )
-                })?;
+                // With nothing applied the file is left byte-for-byte untouched.
+                if report.applied_patch_count > 0 {
+                    let path = file.as_ref().expect("validated above");
+                    write_fixed_catalog(path, &catalog, &fixed_catalog)?;
+                }
                 let out = if compact {
                     report.to_json_compact()
                 } else {
@@ -1021,7 +1038,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                         "ApplyReport serialization failed.",
                     )
                 })?;
-                println!("{out}");
+                outln!("{out}");
             } else {
                 let combined = json!({
                     "report": report,
@@ -1039,7 +1056,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                         "Fix output serialization failed.",
                     )
                 })?;
-                println!("{out}");
+                outln!("{out}");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1075,7 +1092,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                     "EvalSuite serialization failed.",
                 )
             })?;
-            println!("{rendered}");
+            outln!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1116,7 +1133,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 EvalFormat::Text => report.to_text(),
                 EvalFormat::Markdown => report.to_markdown(),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
 
             let failed_top1 = min_top1.is_some_and(|min| report.top1_accuracy < min);
             let failed_recall = min_recall.is_some_and(|min| report.recall_at_k < min);
@@ -1159,7 +1176,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 })?,
                 RulesFormat::Text => explanation.to_text(),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1206,7 +1223,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 EvalFormat::Text => comparison.to_text(),
                 EvalFormat::Markdown => comparison.to_markdown(),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1257,7 +1274,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 EvalFormat::Text => diff.to_text(),
                 EvalFormat::Markdown => diff.to_markdown(),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
 
             if fail_on_regression && diff.regressed {
                 Ok(ExitCode::from(1))
@@ -1328,7 +1345,7 @@ fn mcp_tools_are_agent_ready() {
                 }
             }
 
-            println!(
+            outln!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "initialized": true,
@@ -1349,7 +1366,7 @@ fn mcp_tools_are_agent_ready() {
                     "Schema serialization failed.",
                 )
             })?;
-            println!("{out}");
+            outln!("{out}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1364,11 +1381,11 @@ fn mcp_tools_are_agent_ready() {
                             "Rule list serialization failed.",
                         )
                     })?;
-                    println!("{out}");
+                    outln!("{out}");
                 }
                 RulesFormat::Text => {
                     for r in rules {
-                        println!(
+                        outln!(
                             "{} [{}] ({}) — {}\n  fix: {}",
                             r.code,
                             r.default_severity.as_str().to_uppercase(),
@@ -1408,7 +1425,7 @@ fn mcp_tools_are_agent_ready() {
                 BadgeFormat::Json => badge::endpoint_json(&label, &data),
                 BadgeFormat::Svg => badge::svg(&label, &data),
             };
-            println!("{rendered}");
+            outln!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1541,13 +1558,63 @@ fn render_audit_and_exit(
             )
         })?,
     };
-    println!("{rendered}");
+    outln!("{rendered}");
 
     if passed {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::from(1))
     }
+}
+
+/// `fix --write`: splices the repaired tools into the original file (so envelopes, `_meta`,
+/// vendor fields, and the user's formatting survive) and replaces it atomically.
+fn write_fixed_catalog(path: &Path, before: &Catalog, after: &Catalog) -> Result<(), CliErr> {
+    let original = fs::read_to_string(path).map_err(|e| {
+        CliErr::new(
+            "IO_ERROR",
+            format!("failed to re-read '{}': {e}", path.display()),
+            "Verify the catalog file was not moved or deleted while fixing.",
+        )
+    })?;
+    let serialized = write_back::merge_fixed_tools(&original, before, after).map_err(|e| {
+        CliErr::new(
+            "SERIALIZE_ERROR",
+            e,
+            "Fixed catalog serialization failed; the file was not modified.",
+        )
+    })?;
+    write_atomically(path, &serialized).map_err(|e| {
+        CliErr::new(
+            "IO_ERROR",
+            format!("failed to write '{}': {e}", path.display()),
+            "Verify write permissions on the catalog file and its directory; the original file was not modified.",
+        )
+    })
+}
+
+/// Writes `contents` to a sibling temp file, then renames it over `path`, so an interrupted or
+/// failed write (disk full, killed process) never leaves a truncated catalog behind. The
+/// original file's permissions are kept.
+fn write_atomically(path: &Path, contents: &str) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".mcp-vol-{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    let result = (|| {
+        fs::write(&tmp, contents)?;
+        if let Ok(meta) = fs::metadata(path) {
+            fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn load_eval_suite(path: &Path) -> Result<EvalSuite, CliErr> {
@@ -1589,7 +1656,7 @@ fn load_config(explicit: Option<&Path>) -> Result<AuditConfig, CliErr> {
             "Verify the `--config` path exists or run `mcp-vol schema config` for the schema.",
         )
     })?;
-    serde_json::from_str(&raw).map_err(|e| {
+    serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw)).map_err(|e| {
         CliErr::new(
             "INVALID_CONFIG",
             format!("invalid JSON config '{}': {e}", path.display()),

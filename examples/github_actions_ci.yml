@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Audit MCP tools & write Step Summary + SARIF
-        uses: utkuvolkanuzunhan/MCP-vol@v0.1.0
+        uses: utkuvolkanuzunhan/MCP-vol@v0.2.0
         with:
           # Use `scan: "./src"` (zero-build Rust/TS/Python/Go with inline PR SARIF locations),
           # `stdio: "node dist/index.js"`, `http: "http://127.0.0.1:8080/mcp"`, or `file: "tools.json"`:

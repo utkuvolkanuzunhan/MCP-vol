@@ -1067,6 +1067,84 @@ fn fix_write_preserves_document_shape_and_unknown_fields() {
 }
 
 #[test]
+fn fix_write_keeps_formatting_and_skips_files_with_nothing_to_fix() {
+    let dir = std::env::temp_dir().join(format!("mcp-vol-fix-format-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    // One contradictory hint: the write must touch that line and nothing else.
+    let path = dir.join("tools.json");
+    let original = "{\n  \"tools\": [\n    {\n      \"name\": \"delete_index\",\n      \"description\": \"Deletes the local search index from disk.\",\n      \"inputSchema\": { \"type\": \"object\", \"properties\": { \"name\": { \"type\": \"string\", \"description\": \"Index name.\" } }, \"required\": [\"name\"] },\n      \"annotations\": { \"readOnlyHint\": true, \"destructiveHint\": true }\n    }\n  ]\n}\n";
+    fs::write(&path, original).unwrap();
+    let output = Command::new(bin())
+        .args(["fix", path.to_str().unwrap(), "--write", "--compact"])
+        .output()
+        .expect("run mcp-vol fix --write");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let written = fs::read_to_string(&path).unwrap();
+    let changed: Vec<_> = original
+        .lines()
+        .zip(written.lines())
+        .filter(|(a, b)| a != b)
+        .collect();
+    assert_eq!(changed.len(), 1, "{written}");
+    assert!(
+        changed[0].1.contains("\"readOnlyHint\": false"),
+        "{written}"
+    );
+    assert!(fs::read_dir(&dir).unwrap().all(|e| !e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".tmp")));
+
+    // Already clean for the requested confidence: the file stays byte-for-byte identical.
+    let clean = "[{\"name\":\"get_time\",\"description\":\"Returns the current UTC time as an ISO 8601 string.\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}]";
+    let clean_path = dir.join("clean.json");
+    fs::write(&clean_path, clean).unwrap();
+    let output = Command::new(bin())
+        .args(["fix", clean_path.to_str().unwrap(), "--write", "--compact"])
+        .output()
+        .expect("run mcp-vol fix --write on a clean file");
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["applied_patch_count"], 0);
+    assert_eq!(fs::read_to_string(&clean_path).unwrap(), clean);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compose_errors_name_the_failing_server() {
+    let dir = std::env::temp_dir().join(format!("mcp-vol-compose-err-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join(".mcp.json");
+    fs::write(
+        &cfg,
+        r#"{"mcpServers":{"broken":{"command":"mcp-vol-no-such-binary-xyz","args":["--x"],"env":{"API_KEY":"k"}}}}"#,
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .args([
+            "compose",
+            "--mcp-config",
+            cfg.to_str().unwrap(),
+            "--timeout-secs",
+            "5",
+        ])
+        .output()
+        .expect("run mcp-vol compose");
+    assert_eq!(output.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&output.stderr).expect("JSON error envelope");
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("server 'broken'"), "{message}");
+    assert!(err["error"]["hint"].as_str().unwrap().contains("env"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn scan_fails_when_no_tools_are_found_unless_allowed() {
     let dir = std::env::temp_dir().join(format!("mcp-vol-empty-scan-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
@@ -1163,4 +1241,32 @@ fn badge_reuses_an_existing_report_and_rejects_two_sources() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("INVALID_REPORT"));
 
     fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn closed_stdout_pipe_exits_quietly_instead_of_panicking() {
+    // ~90 KB of JSON: more than a pipe buffer, so writing hits EPIPE once the reader is gone.
+    let catalog = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../benchmarks/catalogs/github.json"
+    );
+    let mut child = Command::new(bin())
+        .args(["check", catalog, "--format", "json", "--fail-on", "none"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp-vol check");
+
+    let mut first = [0u8; 16];
+    std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut first).unwrap();
+    drop(child.stdout.take());
+
+    let output = child.wait_with_output().expect("wait for mcp-vol");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "unexpected panic: {stderr}");
+    assert_ne!(
+        output.status.code(),
+        Some(101),
+        "exited via panic: {stderr}"
+    );
 }

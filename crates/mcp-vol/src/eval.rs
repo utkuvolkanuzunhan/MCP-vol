@@ -208,7 +208,7 @@ impl EvalSuite {
 
     /// Parses a suite from either a JSON array `[EvalCase, ...]` or `{ "cases": [...] }`.
     pub fn from_json(json: &str) -> Result<Self> {
-        let value: Value = serde_json::from_str(json)?;
+        let value: Value = serde_json::from_str(crate::model::strip_bom(json))?;
         let cases_val = if value.is_array() {
             value
         } else if let Some(cases) = value.get("cases") {

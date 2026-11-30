@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
+### Upgrading from 0.1
+- `mcp-vol patch` / `suggest_patches` paths now address tools by array index (`/tools/3/...`), not by name. Use each patch's `tool` field if you read tool names out of paths.
+- `mcp-vol scan` exits 2 (`NO_TOOLS_FOUND`) when it finds no tools; pass `--allow-empty` for the old behavior.
+- Minimum Rust: the CLI needs 1.85 and the `rmcp` feature needs 1.88; the library alone still builds on 1.82.
+- GitHub Action users: change `uses: utkuvolkanuzunhan/MCP-vol@v0.1.0` to `@v0.2.0`.
+
 ### Added
 - **`mcp-vol badge`:** prints a README badge for the audit score from any `check` source, `--scan <path>`, or an existing `--report`. `--format markdown` (default) gives a shields.io image link, `json` a shields.io endpoint document for CI-refreshed badges, and `svg` a self-contained badge that needs no external service. Pure formatting in the CLI: no network calls and no new dependencies. Projects using it can list themselves in `USED_BY.md`.
 - **Browser playground (https://utkuvolkanuzunhan.github.io/MCP-vol/):** the auditor compiled to WebAssembly (`crates/mcp-vol-wasm`, a dependency-free C-ABI wrapper) behind a static page in `playground/`. Paste a `tools/list` JSON or Rust/TypeScript/Python/Go source and see the score, findings, `fix_hint`s, RFC 6902 patches and the auto-fixed catalog without installing anything; the 16 official reference-server catalogs load as one-click examples and results can be shared by URL. Deployed to GitHub Pages by `.github/workflows/pages.yml`; CI builds it on every PR.
@@ -18,14 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **pre-commit integration (`.pre-commit-hooks.yaml`):** `mcp-vol-scan` (static scan, runs when Rust/TS/JS/Python/Go files change) and opt-in `mcp-vol-check` (committed `tools/list` JSON catalog). Both call the `mcp-vol` binary from `PATH`.
 - **MCP Bundle (`.mcpb`) builder (`packaging/build_mcpb.py`):** packs the release binaries for Linux x64/arm64, macOS x64/arm64 and Windows x64 into one `mcp-vol.mcpb` (manifest 0.3, `server/run.sh` picks the binary for the CPU), for one-click install in Claude Desktop and for Smithery's local-server listing. Standard library only, reproducible output, tests in `packaging/test_build_mcpb.py`.
 - **`tools/list` pagination over `--http`:** the zero-dependency Streamable HTTP client now follows `nextCursor` across pages on the same `Mcp-Session-Id`, matching `--stdio`.
-
+- **`ToolSpec::unresolved` / `ToolSpec::with_unresolved` / `ToolSpec::is_unresolved`:** tool-relative JSON pointers (`/description`, `/annotations`, `/inputSchema/properties/<p>/description`, `.../enum`) that a static scan found declared but could not evaluate. Rules skip findings about those locations instead of reporting the value as missing. The field is empty for live and JSON catalogs, omitted from serialized output when empty, and excluded from `fingerprint()` and token estimates.
+- **Real-world scanner fixtures (`crates/mcp-vol/tests/fixtures/source_scan/`, `integration_source_scan.rs`):** excerpts of the `git`, `time` and `memory` reference servers, Exa, Desktop Commander, Tavily and Firecrawl, each pinning one false positive below and the true positives that must stay.
 - **Authenticated and HTTPS `--http` sources (CLI):** global `--header "Name: value"` (repeatable) and `--bearer-token-env VAR` (sends `Authorization: Bearer` from an environment variable, keeping tokens out of shell history). `https://` URLs work with the opt-in `https` Cargo feature (`cargo install mcp-vol-cli --features https`), which uses pure-Rust `rustls` + Mozilla roots and no async runtime; `--ca-cert` adds a private CA. Prebuilt release binaries and the Docker image are built with `https`; the default source build is unchanged and dependency-free. Header values are validated against CR/LF injection, client-managed headers (`Host`, `Content-Length`, `Mcp-Session-Id`, ...) cannot be overridden, URL-embedded credentials are rejected, and a warning is printed when `Authorization` would go over plain `http://` to a non-loopback host. Full OAuth flows are out of scope; pass an already-issued access token.
 - **`fastembed` embedding-ranker example (`examples/fastembed-ranker`):** standalone crate implementing `Ranker` with local `fastembed` embeddings and a BM25 + embedding Reciprocal Rank Fusion, benchmarked with `compare_rankers`. It is not a workspace member, so neither the libraries nor CI pull in ONNX Runtime.
-
 - **Project docs:** README terminal demo (`docs/demo/demo.tape`, rendered with VHS), a 1280×640 social preview image (`docs/assets/`), `CODE_OF_CONDUCT.md`, and a rewritten `CONTRIBUTING.md` (setup, repository layout, how to report false positives) and `SECURITY.md` (supported versions, HTTPS/auth threat model).
-
 - **npm and PyPI distribution (`npx mcp-vol`, `uvx mcp-vol`, `pipx run mcp-vol`):** the release workflow now repackages the exact prebuilt binaries as an `mcp-vol` npm launcher with five `mcp-vol-<os>-<cpu>` platform packages (`optionalDependencies`, no postinstall script, npm provenance) and as `py3-none-<platform>` binary wheels published with PyPI trusted publishing. Packaging lives in `packaging/build_packages.py` (standard library only, reproducible wheels) with tests run in CI. `server.json` lists the npm and PyPI packages for the MCP Registry.
 - **Linux arm64 and static Linux binaries:** releases add `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` archives that run on any distro (glibc or musl); `action.yml` uses the arm64 build on `Linux-aarch64` runners.
+- **Fuzz-style robustness tests (`crates/mcp-vol/tests/robustness_fuzz.rs`):** every scanner fixture (now including Rust and Go) is truncated and mutated and fed to all four source scanners, and random tool catalogs go through audit, patch, apply, explain, eval, and compose; no input may panic. `MCP_VOL_FUZZ_SCALE` / `MCP_VOL_FUZZ_SEED` run longer local campaigns.
 
 - **Opt-in pull request comment in the GitHub Action:** `comment: true` posts the Markdown report as a single PR comment that is updated in place on later pushes; `footer: false` removes the small "Checked by mcp-vol" line. Off by default, skipped with a notice on forks and non-PR events, and never changes the step result.
 
@@ -36,8 +44,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release binaries are stripped with thin LTO (about 20% smaller), and the Windows binary statically links the C runtime (no Visual C++ redistributable needed). Each Unix binary self-audits over stdio before it is packaged.
 - `SourceLanguage` is now `#[non_exhaustive]` so future scanner languages are not breaking changes.
 - `--stdio` and `--http` share one pagination loop (`pagination.rs`). A repeated cursor, a non-string `nextCursor`, or more than 100 pages now fails with an actionable error instead of silently auditing a truncated catalog.
+- CI now checks the documented minimum Rust versions (library 1.82, CLI 1.85, `rmcp` feature 1.88) and runs the test suite and stdio self-audit on Windows and macOS, matching the platforms release binaries ship for.
 
 ### Fixed
+- **`fix --write` keeps your formatting:** only the changed values are spliced into the file, so a one-hint fix is a one-line diff. Before, the whole file was re-serialized with every object's keys sorted alphabetically. The write is now atomic (temp file + rename, permissions kept), a file with nothing to fix is left byte-for-byte untouched, and a UTF-8 byte order mark and compact layout survive.
+- **`--http` chunked responses with non-ASCII text:** chunked bodies were decoded after a lossy UTF-8 conversion, so a multi-byte character split across chunks shifted every later chunk and broke the JSON. De-chunking now runs on raw bytes.
+- **`--http` SSE responses:** multi-line `data:` fields are joined as the SSE spec says, and the event whose JSON-RPC `id` matches the request is used instead of simply the last one, so a trailing notification or server request no longer hides the `tools/list` result. A URL with a query but no path (`http://host:3000?x=1`) or a `#fragment` no longer ends up in the host.
+- **`--stdio` robustness:** a non-UTF-8 log line on the server's stdout is skipped instead of aborting the run, and a server-to-client request (`ping`, `roots/list`) that reuses the id of a pending request is no longer taken as its response.
+- **`--stdio` on Windows:** `npx`, `uvx`, and other `.cmd` launchers are found on `PATH` (Rust's `Command` only appends `.exe`).
+- **Command splitting:** `--stdio` and `compose --mcp-config` now follow POSIX quoting: backslashes inside double quotes stay literal unless they escape `"`, `\`, `$`, or `` ` `` (so `"C:\path\server.js"` works), and quoted empty arguments are kept. `--mcp-config` args with backslashes, quotes, or empty strings reach the server unchanged.
+- **`compose --mcp-config`:** a server that fails to start is named in the error, with a hint that per-server `env`, `cwd`, and `headers` are not applied (servers inherit the caller's environment). Servers marked `"disabled": true` are skipped, as the client would.
+- **Patches for duplicate tool names:** when two tools share a name, no patch is emitted for that name, because a name-keyed finding cannot say which tool it means; before, both tools' fixes landed on the first.
+- **Clearer input errors:** catalog errors name the offending tool by index and name (for example tool #3 `search`), a non-array `tools` and a saved JSON-RPC error response get their own message, and a leading UTF-8 BOM is accepted in catalogs, eval suites, MCP client configs, and `.mcp-vol.json`.
+- **TypeScript scanner rewritten as a small static evaluator** (`source_scan/js.rs`). It masks comments and regex literals, then follows `const` bindings and one-expression helpers in the same file and across scanned files (`z.enum(SEARCH_TYPES)` imported from `./searchType.js`, `lenientOptionalNumber().describe(...)`), evaluates templates, `+` joins, ternaries and `[...].join()`, and reads tool config by key. False positives fixed:
+  - `VOL009`: the `annotations` object's `readOnlyHint`/... were read as parameters when `inputSchema` was an identifier (Exa `agent_run`).
+  - `VOL001`: a description built by a function call (`buildAgentRunDescription(...)`) was reported as missing.
+  - `VOL009`: `.describe()` on a helper call or a shared zod constant was not seen (Exa `highlightsMaxCharacters`, memory `observationLimit`).
+  - `VOL010`: `z.enum(CONSTANT)` was not recognized as an enum.
+  - `VOL007`: positional annotations in `server.tool(name, description, shape, annotations, cb)` were missed.
+  - Coverage: `addTool({...})` (FastMCP TS), raw `ListTools` handlers returning `{ name, description, inputSchema }` objects, JSON Schema literals and `zodToJsonSchema(X)` are now found (Firecrawl, Tavily, Desktop Commander previously yielded 0 tools).
+- **Python scanner rewritten** (`source_scan/py.rs`): comments are masked before parsing (`time` `convert_time` comments were read as parameters, `VOL009`); parenthesized and implicitly concatenated descriptions, f-strings and string constants are evaluated (`git` `log`/`merge`/`remote`, `VOL001`); multi-line `Annotated[..., Field(description=(...))]` is read (`VOL009`); `name=GitTools.STATUS.value` resolves through `str` enums; `annotations=READ_ONLY` and helpers such as `writes(destructive=True, idempotent=True)` resolve to their hints (`VOL007`); `Literal[...]` and `Enum` parameter types become `enum` (`VOL010`); `Field(...)` without a default stays required.
+- **`VOL006`:** a negation now covers a coordinated verb list within its clause, so "does not close, link, comment on, or otherwise modify any issue" no longer reads as a write (github-mcp-server `find_duplicate`). The scope ends at the sentence end or at a contrast word (`but`, `however`, ...).
+- **`VOL022`:** `TODO`/`FIXME` quoted or used as a search term ("find TODO comments", `pattern="TODO"`) is no longer reported as a placeholder.
 - **Exponential `$ref` expansion (hang / DoS):** a ~3 KB `inputSchema` whose local definitions each reference the next one twice (`allOf: [{"$ref": B}, {"$ref": B}]`) made `check`, `scan`, and the `mcp-vol mcp` tools run for minutes. Both schema walkers now stop after 10,000 visited nodes, and such schemas are reported as `VOL023` with `evidence.ref_expansion_budget_exhausted = true`.
 - **Eval metrics with third-party rankers:** `EvalSuite::run` now scores only the first `k` distinct candidates, so a `Ranker` that ignores `top_k` or repeats a tool can no longer inflate Recall@k, MRR, or NDCG@k. A perfect ranking also scores NDCG = 1.0 when `acceptable_tools` repeats the primary tool.
 - **`--stdio` with chatty servers:** mcp-vol stopped reading the child's stderr after 4 KiB and closed the pipe, so a server that kept logging died of `EPIPE` / `SIGPIPE` and could not be audited. stderr is now drained until the child exits (the first 4 KiB are still kept for error messages), and a grandchild holding the pipe open (e.g. `npx` -> `node`) can no longer stall shutdown.
@@ -45,10 +73,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`mcp-vol mcp` protocol conformance:** `initialize` negotiates the protocol version (echoes a supported one, otherwise answers with `2025-11-25`) instead of echoing any string; JSON-RPC batches get a `-32600` error instead of no response; unknown tool names are a `-32602` protocol error.
 - **MSRV claim:** the README badge and `rust-version` said Rust 1.82 for everything, but the CLI does not build below 1.85 (clap 4.6 uses edition 2024) and the `rmcp` feature needs 1.88. `mcp-vol-cli` now declares `rust-version = "1.85"` and the docs state all three minimums (each verified with that toolchain).
 - `SECURITY.md` now covers `https`, auth headers, the response cap, and the fact that `compose --mcp-config` launches every command in the given config.
+- **Closed stdout pipe:** `mcp-vol check big.json --format text | head -n 2` panicked with "Broken pipe" once the output passed the pipe buffer. The CLI now exits quietly with status 141 (as if killed by `SIGPIPE`).
 - `--http` refuses responses larger than 64 MiB instead of buffering without limit.
 - `VOL006` fix hints name the wire fields (`annotations.readOnlyHint`, `destructiveHint`) instead of Rust-only `Some(...)` syntax, so they read correctly for TypeScript, Python, and Go servers.
+- **`--stdio` on Windows:** backslashes are path separators there, so they are kept unquoted (`C:\tools\server.exe`, `\\host\share`) and only escape a quote character. Unix keeps `sh` rules.
 
 ### Known limitations
+- TypeScript/Python values built at runtime (a call into an unscanned package, a loop) stay unknown: they are listed in `unresolved` and not reported. Use `mcp-vol check --stdio` for a full audit of such servers.
 - Finding `json_pointer`s address tools by **name** (`/tools/<name>/...`) so they stay readable and stable across reordering; they locate a field but are not RFC 6901 pointers into the array. Patch paths (above) are.
 - Go descriptions or schemas built at runtime (e.g. `fmt.Sprintf`, `strings.Builder`, schemas generated by helper functions) cannot be resolved statically; such descriptions are reported as missing. Use `mcp-vol check --stdio` for those servers.
 
@@ -77,3 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Distroless multi-stage `Dockerfile` (MCP Registry OCI label) and `[package.metadata.binstall]` for instant `cargo binstall mcp-vol-cli`.
 - **AI Discovery & Ecosystem Integration:** Ships with `llms.txt`, `llms-full.txt`, `context7.json`, official MCP Registry `server.json`, `skills/mcp-vol-audit/SKILL.md`, `AGENTS.md`, prebuilt-binary Composite GitHub Action (`action.yml` supporting `scan`, `file`, `stdio`, `http`), and cross-platform Release workflow (`release.yml`).
 - **Reproducible real-world benchmark:** 16 official MCP reference servers (115 tools), 2 multi-server stacks (Coding Agent & DevOps), 4 selection eval suites (44 queries with NDCG@3), and 1,000-tool `Bm25Index` scale benchmark in `benchmarks/REPORT.md`.
+
+[Unreleased]: https://github.com/utkuvolkanuzunhan/MCP-vol/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/utkuvolkanuzunhan/MCP-vol/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/utkuvolkanuzunhan/MCP-vol/releases/tag/v0.1.0

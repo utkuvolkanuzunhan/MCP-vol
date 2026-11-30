@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT OR Apache-2.0"
@@ -18,7 +18,7 @@ keywords = ["mcp", "rmcp", "linter", "bm25", "ai-agent"]
 categories = ["development-tools", "development-tools::testing", "text-processing"]
 
 [workspace.dependencies]
-mcp-vol = { version = "0.1.0", path = "crates/mcp-vol" }
+mcp-vol = { version = "0.2.0", path = "crates/mcp-vol" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
