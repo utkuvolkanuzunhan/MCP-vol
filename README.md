@@ -242,6 +242,14 @@ fn rmcp_tools_pass_selection_audit() {
 
 ### 4. Register as an MCP Server for AI Coding Agents (Native Binary or Distroless Docker)
 
+**Claude Code plugin** (MCP server, the `mcp-vol-audit` skill and a `/mcp-vol:lint-mcp-tools` command in one step):
+
+```text
+/plugin install mcp-vol --marketplace utkuvolkanuzunhan/MCP-vol
+```
+
+Other clients:
+
 ```json
 {
   "mcpServers": {
