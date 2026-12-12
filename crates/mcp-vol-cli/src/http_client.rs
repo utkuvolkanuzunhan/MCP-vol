@@ -652,6 +652,10 @@ mod tls {
                     .map_err(|e| format!("--ca-cert '{}': {e}", path.display()))?;
             }
         }
+        // rustls 0.23.50+ deprecates the ring provider because it has no post-quantum key exchange. We keep ring:
+        // the `https` feature must stay pure Rust with no C/CMake toolchain (aws-lc-rs needs one), and this client
+        // only fetches `tools/list` from servers the user points it at.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
