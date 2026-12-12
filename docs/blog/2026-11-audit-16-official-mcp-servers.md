@@ -122,7 +122,7 @@ Full tables are in [`benchmarks/REPORT.md`](../../benchmarks/REPORT.md).
 ## Try it on your own server
 
 ```bash
-# Scan source directly (Rust rmcp, TypeScript SDK + Zod, Python FastMCP)
+# Scan source directly (Rust rmcp, TypeScript SDK + Zod, Python FastMCP, Go mcp-go / go-sdk)
 mcp-vol scan ./src --format sarif > mcp-vol.sarif
 
 # Or audit a running server

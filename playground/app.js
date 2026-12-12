@@ -370,15 +370,44 @@ function runAudit() {
   }
 }
 
+// Common credential shapes. A share link carries the whole input, so anything that looks
+// like a secret gets a confirmation before it is put into a URL.
+const SECRET_PATTERNS = [
+  /\bsk-[A-Za-z0-9_-]{16,}/, // OpenAI / Anthropic style keys
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/, // GitHub tokens
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/,
+  /\bAKIA[0-9A-Z]{16}\b/, // AWS access key id
+  /\bxox[abposr]-[A-Za-z0-9-]{10,}/, // Slack tokens
+  /\bAIza[0-9A-Za-z_-]{30,}/, // Google API keys
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/,
+];
+
+function looksLikeSecret(text) {
+  return SECRET_PATTERNS.some((re) => re.test(text));
+}
+
 async function share() {
-  const hash = await encodeShare(els.mode.value, els.input.value);
+  const text = els.input.value;
+  if (
+    looksLikeSecret(text) &&
+    !window.confirm(
+      "The input looks like it contains an API key or token.\n\n" +
+        "A share link contains the whole input, so anyone who sees the link can read it. Create the link anyway?",
+    )
+  ) {
+    els.status.textContent = "Share link not created.";
+    return;
+  }
+  const hash = await encodeShare(els.mode.value, text);
   const url = `${location.origin}${location.pathname}#${hash}`;
-  history.replaceState(null, "", `#${hash}`);
   try {
+    // Only the clipboard: the input is not written into this tab's address bar or history.
     await navigator.clipboard.writeText(url);
-    els.status.textContent = "Share link copied.";
+    els.status.textContent = "Share link copied. It contains your whole input.";
   } catch {
-    els.status.textContent = "Share link is in the address bar.";
+    history.replaceState(null, "", `#${hash}`);
+    els.status.textContent = "Share link is in the address bar. It contains your whole input.";
   }
 }
 
