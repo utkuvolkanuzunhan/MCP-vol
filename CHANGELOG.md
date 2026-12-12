@@ -131,6 +131,7 @@ Hardening from the December 12 security review:
 - **`fix --write`:** the temp file is created with `create_new` (a planted file or link at its name is removed, never followed), and a catalog that is a symbolic link is written through to its target instead of being replaced by a regular file.
 - **`mcp-vol mcp`:** messages over 16 MiB get a JSON-RPC error instead of being buffered, invalid UTF-8 no longer stops the server, and a panic inside one tool call becomes a `-32603` error instead of ending the session.
 - **`compose --mcp-config`:** `--help` now says that every `command` in the config is started as a local process.
+- **GitHub Action on Windows runners:** the prebuilt `.zip` is extracted with PowerShell `Expand-Archive` when `unzip` is missing (it is on GitHub's Windows images), instead of falling back to a slow `cargo install`.
 
 ### Known limitations
 - TypeScript/Python values built at runtime (a call into an unscanned package, a loop) stay unknown: they are listed in `unresolved` and not reported. Use `mcp-vol check --stdio` for a full audit of such servers.

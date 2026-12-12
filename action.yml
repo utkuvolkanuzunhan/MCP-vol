@@ -142,7 +142,15 @@ runs:
               tar -xzf "$tmp/$base" -C "$tmp/x" || { rm -rf "$tmp"; return 1; }
               bin="mcp-vol"
             else
-              unzip -oq "$tmp/$base" -d "$tmp/x" || { rm -rf "$tmp"; return 1; }
+              # GitHub's Windows runners ship no `unzip` in Git Bash; PowerShell's
+              # Expand-Archive is always there.
+              if command -v unzip >/dev/null 2>&1; then
+                unzip -oq "$tmp/$base" -d "$tmp/x" || { rm -rf "$tmp"; return 1; }
+              else
+                powershell.exe -NoProfile -NonInteractive -Command \
+                  "Expand-Archive -LiteralPath '$(cygpath -w "$tmp/$base")' -DestinationPath '$(cygpath -w "$tmp/x")' -Force" \
+                  || { rm -rf "$tmp"; return 1; }
+              fi
               bin="mcp-vol.exe"
             fi
             if [ ! -f "$tmp/x/$bin" ]; then

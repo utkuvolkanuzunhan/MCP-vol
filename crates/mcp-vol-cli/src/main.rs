@@ -3,6 +3,7 @@ mod http_client;
 mod mcp_server;
 mod pagination;
 mod stdio_client;
+mod untrusted_text;
 mod write_back;
 
 use std::fs;
