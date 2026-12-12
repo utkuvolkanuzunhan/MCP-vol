@@ -46,10 +46,10 @@ Real AI agents rarely load a single MCP server in isolation. Composing official 
 - **Automatic on-demand deferral recommendation:** Defer `filesystem` (**16 tools, 32.0% of context** — saves **~3,391 tokens / ~$2.03 per 200-turn session** via BM25 tool search / `defer_loading`).
 
 ### B. DevOps Stack (`github` + `gitlab` + `slack` + `redis` + `sentry` + `postgres`)
-- **Totals:** **6 servers | 49 tools | ~5,355 tokens** (~$3.21 / 200-turn uncached, ~$0.34 cached) | Score **3.28 / 5.00 (Tier C)**
+- **Totals:** **6 servers | 49 tools | ~5,355 tokens** (~$3.21 / 200-turn uncached, ~$0.34 cached) | Score **3.56 / 5.00 (Tier B)**
 - **Per-server token share:** `github` **58.4%** (3,129 tok) · `gitlab` **19.0%** (1,017 tok) · `slack` **14.6%** (780 tok) · `redis` **4.6%** (248 tok) · `sentry` **2.8%** (148 tok) · `postgres` **0.6%** (33 tok).
-- **Cross-server collisions:** **8 exact duplicates (`sim = 1.00`)** (`create_branch`, `create_issue`, `create_or_update_file`, `create_repository`, `fork_repository`, `get_file_contents`, `push_files`, `search_repositories`) + **3 semantic overlaps** (`github::add_issue_comment` ↔ `gitlab::create_issue`, `gitlab::create_merge_request` ↔ `github::merge_pull_request`, `gitlab::create_issue` ↔ `github::update_issue`).
-- **Namespace-prefix simulation (`<server>_`):** Eliminates **8 → 0 exact duplicates** and lifts combined quality from **3.28 (Tier C) → 3.57 (Tier B)**.
+- **Cross-server collisions:** **8 exact duplicates (`sim = 1.00`)** (`create_branch`, `create_issue`, `create_or_update_file`, `create_repository`, `fork_repository`, `get_file_contents`, `push_files`, `search_repositories`) + **1 semantic overlap** (`gitlab::create_merge_request` ↔ `github::merge_pull_request`, similarity `0.52`).
+- **Namespace-prefix simulation (`<server>_`):** Eliminates **8 → 0 exact duplicates**; combined score moves from **3.56 → 3.57 (Tier B)**. The duplicates are a routing hazard (an agent cannot tell which server a bare `create_issue` belongs to), not mainly a score penalty.
 
 ---
 
