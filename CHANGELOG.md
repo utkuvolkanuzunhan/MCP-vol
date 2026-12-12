@@ -7,10 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- **Broken source no longer keeps its score:** the static scanner is forgiving, so a deleted `)`, `}`, quote or Python `:` often extracted the same tools and showed the same score for code that cannot run. A new syntax sanity check (`check_source_syntax`, `SourceScanReport::syntax_issues`) reports the first unbalanced bracket, unclosed string, template, regex, raw string or comment, or Python `def`/`class` header without `:`. The playground then withholds the score ("—", FAIL) and names the line; `mcp-vol scan` prints a warning per broken file. It tokenizes strings, comments and literals of each language and stays silent on valid code (the test suite checks the whole repository); JSX/TSX files are not checked.
-
-## [0.2.0] - 2026-11-30
+## [0.2.0] - 2026-12-13
 
 ### Upgrading from 0.1
 - `mcp-vol patch` / `suggest_patches` paths now address tools by array index (`/tools/3/...`), not by name. Use each patch's `tool` field if you read tool names out of paths.
@@ -20,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GitHub Action users: change `uses: utkuvolkanuzunhan/MCP-vol@v0.1.0` to `@v0.2.0`. Setting more than one of `scan`, `file`, `stdio` and `http` now fails the step instead of silently using one.
 
 ### Added
+- **Broken source no longer keeps its score:** the static scanner is forgiving, so a deleted `)`, `}`, quote or Python `:` often extracted the same tools and showed the same score for code that cannot run. A new syntax sanity check (`check_source_syntax`, `SourceScanReport::syntax_issues`) reports the first unbalanced bracket, unclosed string, template, regex, raw string or comment, or Python `def`/`class` header without `:`. The playground then withholds the score ("—", FAIL) and names the line; `mcp-vol scan` prints a warning per broken file. It tokenizes strings, comments and literals of each language and stays silent on valid code (the test suite checks the whole repository); JSX/TSX files are not checked.
 - **Output schemas are checked (`VOL020`, `VOL021`):** a declared `outputSchema` with a non-object root, an unresolvable `$ref`, a `required` name missing from `properties`, an empty `enum` or inverted bounds is now reported (pointer `/tools/<name>/outputSchema`, evidence `"schema": "outputSchema"`). MCP clients validate `structuredContent` against it, so such a schema can make every result fail validation. Root combinators are only reported for `inputSchema`, and the existing `inputSchema` auto-fixes are never applied to output-schema findings.
 - **`VOL019` reads the whole schema ("full-schema poisoning"):** hidden directives and invisible characters are now also found in schema `title`, `default`, `examples` and `const` values anywhere in `inputSchema`, and in every description, title, enum value and property name of a declared `outputSchema`.
 - **`mcp-vol diff --fail-on-drift`:** exits 1 when any tool was added, removed or changed its wire definition since the baseline report, even when the score is unchanged. Commit an approved `check --format json` baseline and gate on it in CI so a silent change to the tool surface needs a reviewed baseline update.
