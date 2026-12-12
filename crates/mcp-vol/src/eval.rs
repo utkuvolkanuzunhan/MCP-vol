@@ -308,9 +308,22 @@ impl EvalSuite {
     pub fn generate_adversarial(catalog: &Catalog) -> Self {
         use std::collections::BTreeSet;
 
-        let analysis = crate::collision::analyze_collisions(catalog, 0.45, 0.30);
+        // A catalog of near-identical tools collides pairwise: n tools give n²/2 pairs, and
+        // every case ranks the whole catalog, so 250 look-alike tools took minutes. Each tool
+        // keeps its closest few contrasts, which is what the suite is for.
+        const MAX_CASES_PER_TARGET: usize = 3;
+
+        let mut analysis = crate::collision::analyze_collisions(catalog, 0.45, 0.30);
+        analysis.pairs.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.tool_a.cmp(&b.tool_a))
+                .then_with(|| a.tool_b.cmp(&b.tool_b))
+        });
         let mut cases = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut per_target: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
 
         for pair in &analysis.pairs {
             if pair.tool_a == pair.tool_b {
@@ -322,9 +335,11 @@ impl EvalSuite {
             };
             for (target, sibling) in [(ta, tb), (tb, ta)] {
                 let key = format!("{}_vs_{}", target.name, sibling.name);
-                if !seen.insert(key.clone()) {
+                let count = per_target.entry(target.name.clone()).or_insert(0);
+                if *count >= MAX_CASES_PER_TARGET || !seen.insert(key.clone()) {
                     continue;
                 }
+                *count += 1;
                 let sib_tokens: BTreeSet<String> = crate::text::tokenize_raw(&sibling.name)
                     .into_iter()
                     .chain(

@@ -842,7 +842,15 @@ fn function_return(
     let body_start = src[colon..].find('\n').map(|r| colon + r + 1)?;
     let mut body_indent = None;
     let mut found = None;
-    for (s, e) in line_spans(&src[body_start..]) {
+    // Lazily, line by line: the body ends at the first dedent, so collecting every line up
+    // to the end of the file for each `def` made files with thousands of functions quadratic.
+    let mut offset = 0usize;
+    for raw in src[body_start..].split('\n') {
+        let (s, e) = (offset, offset + raw.len());
+        offset = e + 1;
+        if !super::budget::tick() {
+            break;
+        }
         let line = &src[body_start + s..body_start + e];
         let t = line.trim_start();
         if t.is_empty() {
@@ -1083,6 +1091,9 @@ fn top_level_find(s: &str, needle: u8) -> Option<usize> {
     let mut depth = 0i32;
     let mut i = 0usize;
     while i < bytes.len() {
+        if !super::budget::tick() {
+            return None;
+        }
         match bytes[i] {
             b'"' | b'\'' => {
                 i = string_literal_at(s, i).map_or(bytes.len(), |(_, e)| e);
