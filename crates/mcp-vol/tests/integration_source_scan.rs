@@ -725,3 +725,55 @@ fn scanned_directory_prefix_is_kept_in_source_locations() {
         );
     }
 }
+
+fn fresh_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("mcp-vol-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+const PY_TOOL: &str =
+    "@mcp.tool()\ndef get_status():\n    \"\"\"Reads cluster status and returns JSON.\"\"\"\n    return {}\n";
+
+#[test]
+fn oversized_source_files_are_skipped_not_read() {
+    // Council security review: a hostile checkout must not make `scan` read huge files.
+    let dir = fresh_temp_dir("big-file");
+    std::fs::write(dir.join("small.py"), PY_TOOL).unwrap();
+    let mut big = PY_TOOL.replace("get_status", "big_tool");
+    big.push_str(&"#".repeat(5 * 1024 * 1024));
+    std::fs::write(dir.join("big.py"), big).unwrap();
+
+    let report = scan_path(&dir).expect("scan");
+    assert_eq!(names(&report.tools), ["get_status"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_inside_the_scanned_tree_are_not_followed() {
+    let dir = fresh_temp_dir("symlinks");
+    std::fs::write(dir.join("server.py"), PY_TOOL).unwrap();
+    // A loop back to the root, and a "source file" that is really a device.
+    std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", dir.join("zero.py")).unwrap();
+    let outside = fresh_temp_dir("symlinks-outside");
+    std::fs::write(
+        outside.join("other.py"),
+        PY_TOOL.replace("get_status", "outside_tool"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("linked_dir")).unwrap();
+
+    let report = scan_path(&dir).expect("scan terminates");
+    assert_eq!(report.files_scanned, 1);
+    assert_eq!(names(&report.tools), ["get_status"]);
+
+    // The root itself may be a link the caller chose.
+    let root_link = fresh_temp_dir("symlinks-root").join("root");
+    std::os::unix::fs::symlink(&dir, &root_link).unwrap();
+    assert_eq!(names(&scan_path(&root_link).unwrap().tools), ["get_status"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}

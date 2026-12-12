@@ -122,6 +122,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`cargo binstall mcp-vol-cli`:** the package metadata pointed at `.tgz` archives; it now names the `.tar.gz` (Unix) and `.zip` (Windows) files the release actually publishes.
 - **Docs and `init --rmcp`:** `llms-full.txt` uses `.disable_rule("VOL013")`, gives the Tier D/F cutoff as 1.8 and lists the `NO_TOOLS_FOUND` / `INVALID_REPORT` error codes; crate snippets in `README.md`, `lib.rs`, `llms.txt`, `llms-full.txt` and `mcp-vol init --rmcp` say `0.2`; `SECURITY.md` matches the plain-HTTP warning for all custom headers.
 
+### Security
+Hardening from the December 12 security review:
+- **`scan` on an untrusted checkout:** symbolic links inside the scanned directory are no longer followed (a `loop -> .` link recursed forever, a `x.ts -> /dev/zero` link was read into memory), directories are walked at most 64 levels deep, and source files over 4 MiB are skipped. The root path you pass may still be a link.
+- **GitHub Action token:** `github-token` is only placed in the step environment when `comment: true`, and it is removed from the environment of `mcp-vol` and of the `stdio` server it starts, so a pull request's own server code can no longer read a write-capable token.
+- **GitHub Action install:** a prebuilt binary is only used when its published `.sha256` downloads and matches; a missing checksum file or checksum tool now falls back to the `cargo install` build instead of installing an unverified binary.
+- **`--stdio`:** one stdout message is capped at 64 MiB and the line queue is bounded, so a server that never writes a newline cannot grow memory until the deadline.
+- **`--http`:** error messages show URLs with user-info and query string replaced by `***` (no more `?token=...` in CI logs), and a server-sent `Mcp-Session-Id` is only echoed when it is visible ASCII.
+- **Server text in logs:** server stderr and HTTP error bodies are printed with control characters escaped and each line prefixed with `| `, so a hostile server cannot inject terminal escape sequences or GitHub Actions workflow commands (`::add-mask::`, `::warning::`).
+- **`fix --write`:** the temp file is created with `create_new` (a planted file or link at its name is removed, never followed), and a catalog that is a symbolic link is written through to its target instead of being replaced by a regular file.
+- **`mcp-vol mcp`:** messages over 16 MiB get a JSON-RPC error instead of being buffered, invalid UTF-8 no longer stops the server, and a panic inside one tool call becomes a `-32603` error instead of ending the session.
+- **`compose --mcp-config`:** `--help` now says that every `command` in the config is started as a local process.
+- **GitHub Action on Windows runners:** the prebuilt `.zip` is extracted with PowerShell `Expand-Archive` when `unzip` is missing (it is on GitHub's Windows images), instead of falling back to a slow `cargo install`.
+
 ### Known limitations
 - TypeScript/Python values built at runtime (a call into an unscanned package, a loop) stay unknown: they are listed in `unresolved` and not reported. Use `mcp-vol check --stdio` for a full audit of such servers.
 - Finding `json_pointer`s address tools by **name** (`/tools/<name>/...`) so they stay readable and stable across reordering; they locate a field but are not RFC 6901 pointers into the array. Patch paths (above) are.

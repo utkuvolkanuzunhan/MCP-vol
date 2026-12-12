@@ -99,6 +99,34 @@ struct Endpoint<'a> {
     path: &'a str,
 }
 
+/// The URL as it may appear in an error message: user-info (`user:pw@`), the query string
+/// (`?token=...`) and the fragment are replaced by `***`, so a secret passed in the URL never
+/// reaches stderr or a CI log.
+fn url_for_message(url: &str) -> String {
+    let (scheme, rest) = match url.find("://") {
+        Some(idx) => (&url[..idx + 3], &url[idx + 3..]),
+        None => ("", url),
+    };
+    let cut = rest.find(['?', '#']);
+    let (before, hidden_tail) = match cut {
+        Some(idx) => (&rest[..idx], true),
+        None => (rest, false),
+    };
+    let (authority, path) = match before.find('/') {
+        Some(idx) => (&before[..idx], &before[idx..]),
+        None => (before, ""),
+    };
+    let authority = match authority.rsplit_once('@') {
+        Some((_, host)) => format!("***@{host}"),
+        None => authority.to_string(),
+    };
+    let mut out = format!("{scheme}{authority}{path}");
+    if hidden_tail {
+        out.push_str("?***");
+    }
+    out
+}
+
 fn parse_url(url: &str) -> Result<Endpoint<'_>, String> {
     let (scheme, rest) = if let Some(rest) = url.strip_prefix("http://") {
         (Scheme::Http, rest)
@@ -106,7 +134,8 @@ fn parse_url(url: &str) -> Result<Endpoint<'_>, String> {
         (Scheme::Https, rest)
     } else {
         return Err(format!(
-            "invalid `--http` URL '{url}': expected `http(s)://<host>[:<port>]/<path>`"
+            "invalid `--http` URL '{}': expected `http(s)://<host>[:<port>]/<path>`",
+            url_for_message(url)
         ));
     };
     // Drop any `#fragment`: it is client-side only and must not be sent.
@@ -118,7 +147,8 @@ fn parse_url(url: &str) -> Result<Endpoint<'_>, String> {
     };
     if authority.contains('@') {
         return Err(format!(
-            "credentials in `--http` URL '{url}' are not supported; use `--header` or `--bearer-token-env`"
+            "credentials in `--http` URL '{}' are not supported; use `--header` or `--bearer-token-env`",
+            url_for_message(url)
         ));
     }
     let default_port = if scheme == Scheme::Https { 443 } else { 80 };
@@ -127,12 +157,12 @@ fn parse_url(url: &str) -> Result<Endpoint<'_>, String> {
         Some((h, p)) if !p.contains(']') => (
             h,
             p.parse::<u16>()
-                .map_err(|_| format!("invalid port in URL '{url}'"))?,
+                .map_err(|_| format!("invalid port in URL '{}'", url_for_message(url)))?,
         ),
         _ => (authority, default_port),
     };
     if host.is_empty() {
-        return Err(format!("missing host in URL '{url}'"));
+        return Err(format!("missing host in URL '{}'", url_for_message(url)));
     }
     Ok(Endpoint {
         scheme,
@@ -176,6 +206,11 @@ fn valid_protocol_version(v: &str) -> bool {
         && v.len() <= 64
         && v.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+/// `Mcp-Session-Id` as the MCP spec allows it: 1-1024 visible ASCII characters (0x21-0x7E).
+fn valid_session_id(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 1024 && v.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -366,6 +401,14 @@ fn http_post_json(
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
             if key == "mcp-session-id" && !val.is_empty() {
+                // Echoed in later request headers, so it must not be able to inject header
+                // lines; the MCP spec limits session ids to visible ASCII (0x21-0x7E).
+                if !valid_session_id(val) {
+                    return Err(
+                        "MCP HTTP server sent an invalid Mcp-Session-Id (only visible ASCII is allowed)"
+                            .to_string(),
+                    );
+                }
                 resp_session_id = Some(val.to_string());
             } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
                 is_chunked = true;
@@ -384,9 +427,10 @@ fn http_post_json(
     };
 
     if !(200..300).contains(&status_code) {
+        let snippet: String = decoded_body.trim().chars().take(240).collect();
         return Err(format!(
-            "MCP HTTP server returned HTTP {status_code}: {}",
-            decoded_body.trim().chars().take(240).collect::<String>()
+            "MCP HTTP server returned HTTP {status_code}:\n{}",
+            crate::untrusted_text::quote_server_text(&snippet)
         ));
     }
 
@@ -856,6 +900,35 @@ mod tests {
         );
         let ep = parse_url("http://localhost/mcp?x=1#y").unwrap();
         assert_eq!(ep.path, "/mcp?x=1");
+    }
+
+    #[test]
+    fn url_errors_never_print_credentials_or_query_secrets() {
+        for (url, secret) in [
+            ("https://alice:hunter2@example.com/mcp", "hunter2"),
+            ("http://example.com:notaport/mcp?token=s3cr3t", "s3cr3t"),
+            ("ftp://example.com/mcp?api_key=s3cr3t", "s3cr3t"),
+            ("http://:80/mcp?token=s3cr3t", "s3cr3t"),
+        ] {
+            let Err(err) = parse_url(url) else {
+                panic!("{url} should be rejected")
+            };
+            assert!(!err.contains(secret), "{err}");
+        }
+        assert_eq!(
+            url_for_message("https://u:p@host:8443/a/b?t=1#f"),
+            "https://***@host:8443/a/b?***"
+        );
+        assert_eq!(url_for_message("http://host/mcp"), "http://host/mcp");
+    }
+
+    #[test]
+    fn session_ids_must_be_visible_ascii() {
+        assert!(valid_session_id("1868a90c-4b5e-4d1f-9a3b-7f0e2d1c6b5a"));
+        assert!(!valid_session_id("abc\rX-Injected: 1"));
+        assert!(!valid_session_id("has space"));
+        assert!(!valid_session_id(""));
+        assert!(!valid_session_id(&"a".repeat(1025)));
     }
 
     #[test]

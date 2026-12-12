@@ -34,6 +34,43 @@ fn self_audit_over_live_stdio_scores_perfect_5() {
 }
 
 #[test]
+fn mcp_server_refuses_oversized_messages_and_keeps_serving() {
+    let mut child = Command::new(bin())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp-vol mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    // 17 MiB without a newline inside, then a normal ping on the next line.
+    let writer = std::thread::spawn(move || {
+        let chunk = vec![b'x'; 1024 * 1024];
+        for _ in 0..17 {
+            stdin.write_all(&chunk).unwrap();
+        }
+        stdin.write_all(b"\n").unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":9,"method":"ping"}}"#).unwrap();
+        stdin.flush().unwrap();
+        stdin
+    });
+
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let refused: Value = serde_json::from_str(&line).expect("error response");
+    assert_eq!(refused["error"]["code"], -32600);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let pong: Value = serde_json::from_str(&line).expect("ping response");
+    assert_eq!(pong["id"], 9);
+    assert_eq!(pong["result"], json!({}));
+
+    drop(writer.join().unwrap());
+    let _ = child.wait();
+}
+
+#[test]
 fn mcp_server_handles_all_seven_tool_calls() {
     let mut child = Command::new(bin())
         .arg("mcp")

@@ -12,6 +12,11 @@ use crate::pagination::collect_tools_list_pages;
 
 /// Bytes of server stderr kept for error messages; the rest is drained and discarded.
 const STDERR_KEEP_BYTES: usize = 4096;
+/// Longest single stdout line (one JSON-RPC message) accepted from a `--stdio` server; the
+/// same 64 MiB ceiling the HTTP client puts on a response body.
+const MAX_STDOUT_LINE_BYTES: u64 = 64 * 1024 * 1024;
+/// Stdout lines buffered ahead of the reader before the helper thread waits.
+const STDOUT_QUEUE_LINES: usize = 256;
 
 /// Default wall-clock timeout for `--stdio` MCP server handshake and `tools/list`.
 pub const DEFAULT_STDIO_TIMEOUT_SECS: u64 = 15;
@@ -43,16 +48,28 @@ pub fn fetch_catalog_over_stdio(command_line: &str, timeout: Duration) -> Result
     let stderr = child.stderr.take();
 
     // Read stdout lines asynchronously on a helper thread so we can enforce hard deadlines.
-    let (tx, rx) = mpsc::channel::<Result<Option<String>, String>>();
+    // The channel is bounded (back-pressure instead of an ever-growing queue) and so is each
+    // line: a server that never sends a newline cannot grow memory until the deadline.
+    let (tx, rx) = mpsc::sync_channel::<Result<Option<String>, String>>(STDOUT_QUEUE_LINES);
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut line = Vec::new();
         loop {
             line.clear();
             // Byte-oriented: a non-UTF-8 log line on stdout must be skipped, not abort the run.
-            match reader.read_until(b'\n', &mut line) {
+            match (&mut reader)
+                .take(MAX_STDOUT_LINE_BYTES + 1)
+                .read_until(b'\n', &mut line)
+            {
                 Ok(0) => {
                     let _ = tx.send(Ok(None));
+                    break;
+                }
+                Ok(n) if n as u64 > MAX_STDOUT_LINE_BYTES => {
+                    let _ = tx.send(Err(format!(
+                        "MCP server wrote a stdout line longer than {} MiB",
+                        MAX_STDOUT_LINE_BYTES / (1024 * 1024)
+                    )));
                     break;
                 }
                 Ok(_) => {
@@ -110,7 +127,10 @@ pub fn fetch_catalog_over_stdio(command_line: &str, timeout: Duration) -> Result
         if stderr_text.is_empty() {
             msg
         } else {
-            format!("{msg}\nserver stderr:\n{stderr_text}")
+            format!(
+                "{msg}\nserver stderr:\n{}",
+                crate::untrusted_text::quote_server_text(&stderr_text)
+            )
         }
     })
 }
