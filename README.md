@@ -2,7 +2,7 @@
 
 **Clippy / Ruff for MCP tools.** A zero-LLM, deterministic linter and CI gate for Model Context Protocol tool definitions.
 It reads tools straight from Rust, TypeScript, Python and Go source, so you can lint a server **without building or running it**, or point it at a live server.
-It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with **$0 API cost** and the same result on every run.
+It audits all 16 official MCP reference servers (115 tools) in **about 37 ms** on one developer machine, with **$0 API cost** and the same result on every run.
 
 **[▶ Try it in your browser](https://utkuvolkanuzunhan.github.io/MCP-vol/)**: paste a `tools/list` response or server source and get the score, findings and fix hints instantly. Runs locally in WebAssembly, nothing is uploaded.
 
@@ -101,7 +101,7 @@ Outputs are made for agents that write and run code:
 
 ## Real-World Benchmark (16 Official MCP Reference Servers, 115 Tools)
 
-Auditing all **16 official Model Context Protocol reference servers** ([`benchmarks/catalogs/`](benchmarks/catalogs/), 115 published tools, ~15,130 serialized tokens) against all **24 rules (`VOL001`–`VOL024`)** takes **36.6 ms merged** (**81.6 ms** across 16 cold process spawns) with $0 LLM spend and **0 false positives** across `VOL019`–`VOL023`:
+Auditing all **16 official Model Context Protocol reference servers** ([`benchmarks/catalogs/`](benchmarks/catalogs/), 115 published tools, ~15,130 serialized tokens) against all **24 rules (`VOL001`–`VOL024`)** takes **36.6 ms merged** (**81.6 ms** across 16 cold process spawns; single runs on one developer machine, so expect different numbers on yours) with $0 LLM spend. The error rules `VOL019`–`VOL023` (hidden directives, broken or unsatisfiable schemas, placeholders, over-complex schemas) did not fire on any of these 115 tools, so this set says nothing yet about their false-positive rate:
 
 | Official Server | Tools | Score | Tier | Worst Tool | Est. Tokens | Est. $/200t | Errors | Warnings | Info | Key Verified Findings |
 |---|---:|---:|:---:|---:|---:|---:|---:|---:|---:|---|
@@ -121,7 +121,7 @@ Auditing all **16 official Model Context Protocol reference servers** ([`benchma
 > **Multi-server & scale highlights:**
 > - **DevOps Stack (`github` + `gitlab` + `slack` + `redis` + `sentry` + `postgres`, 49 tools):** `mcp-vol compose` catches **8 exact duplicate names (`sim = 1.00`)** + **3 semantic overlaps**, shows `github` consumes **58.4%** of total context, and proves `<server>_` namespacing lifts quality from **3.28 (Tier C) → 3.57 (Tier B)** (`8 → 0` exact duplicates).
 > - **Coding Agent Stack (`filesystem` + `git` + `github` + `memory` + `fetch` + `sequentialthinking`, 67 tools, ~10,597 tokens):** catches `github::create_branch` ↔ `git::git_create_branch` (`sim = 0.62`) and recommends deferring `filesystem` (**saves ~3,391 tokens / ~$2.03 per 200-turn session**).
-> - **1,000-Tool `Bm25Index` Latency:** **39.6 µs/query** (**495.6× faster** than stateless BM25; 100/100 Top-1 hits; reproducible via `cargo run --release -p mcp-vol --example bm25_scale_bench`). Across 44 real eval queries on `filesystem`, `slack`, `github`, and `git`, `Bm25Index` scores **100.0% Top-1 / 100.0% Recall@3 / 1.0000 NDCG@3**. See [`benchmarks/REPORT.md`](benchmarks/REPORT.md) for full tables.
+> - **1,000-Tool `Bm25Index` Latency:** **39.6 µs/query** (**495.6× faster** than stateless BM25; 100/100 Top-1 hits; reproducible via `cargo run --release -p mcp-vol --example bm25_scale_bench`). Across 44 real eval queries on `filesystem`, `slack`, `github`, and `git`, `Bm25Index` scores **100.0% Top-1 / 100.0% Recall@3 / 1.0000 NDCG@3**. These 44 queries were written by this project, so treat them as a regression check, not a general accuracy claim. See [`benchmarks/REPORT.md`](benchmarks/REPORT.md) for full tables.
 
 ---
 
@@ -250,7 +250,7 @@ fn rmcp_tools_pass_selection_audit() {
     // 1. One-line deterministic 24-rule audit gate (panics with worst-tool-first RepairPlan)
     assert_rmcp_tools_clean(&tools);
 
-    // 2. Or inspect report, RFC 6902 patches, and sub-millisecond Bm25Index routing accuracy
+    // 2. Or inspect report, RFC 6902 patches, and Bm25Index routing accuracy
     let catalog = Catalog::from_rmcp(&tools);
     let report = audit_rmcp(&tools);
     let _patches = suggest_patches(&catalog, &report);

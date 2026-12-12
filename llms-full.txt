@@ -1,6 +1,6 @@
 # mcp-vol — Complete Single-File Reference for AI Coding Agents
 
-> Zero-LLM, sub-millisecond deterministic MCP tool linter (24 rules `VOL001`–`VOL024`), zero-build Rust/TypeScript/Python/Go static source scanner with SARIF `physicalLocation`, multi-server stack composer, recursive JSON Schema & structural integrity walker, sibling collision & TDQS shadowing analyzer, RFC 6902 mechanical auto-fixer, LLM token/USD & prompt-cache diff engine, and pre-indexed 39.6 µs/query `Bm25Index` + explainability + NDCG@k routing evaluation harness.
+> Zero-LLM, deterministic MCP tool linter (24 rules `VOL001`–`VOL024`), zero-build Rust/TypeScript/Python/Go static source scanner with SARIF `physicalLocation`, multi-server stack composer, recursive JSON Schema & structural integrity walker, sibling collision & TDQS shadowing analyzer, RFC 6902 mechanical auto-fixer, LLM token/USD & prompt-cache diff engine, and pre-indexed 39.6 µs/query `Bm25Index` + explainability + NDCG@k routing evaluation harness.
 >
 > Repository: https://github.com/utkuvolkanuzunhan/MCP-vol
 > Crates: `mcp-vol` (library, `#![deny(missing_docs)]`, 3 default deps: `serde`, `serde_json`, `thiserror`) and `mcp-vol-cli` (binary: `mcp-vol`)

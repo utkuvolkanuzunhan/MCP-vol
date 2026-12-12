@@ -2,7 +2,7 @@
 
 This report evaluates **16 official Model Context Protocol reference servers** (**115 published tools**, **~15,130 serialized context tokens**) extracted verbatim from [`modelcontextprotocol/servers`](https://github.com/modelcontextprotocol/servers) and [`modelcontextprotocol/servers-archived`](https://github.com/modelcontextprotocol/servers-archived) (see [`NOTICE.md`](NOTICE.md) for upstream MIT attribution), plus `mcp-vol`'s own 7-tool stdio MCP server (`mcp-vol mcp`), two real multi-server agent stacks, four selection-routing suites (44 queries), and a 1,000-tool `Bm25Index` scale benchmark.
 
-All results are **100% deterministic**, require **zero LLM calls** ($0.00 API cost), and can be reproduced locally in under 100 ms.
+All audit results (scores, findings, token estimates) are **deterministic**, require **zero LLM calls** ($0.00 API cost), and reproduce exactly. Timings are single runs on one developer machine (hardware not recorded); they show the order of magnitude, and your numbers will differ.
 
 ---
 
@@ -30,7 +30,7 @@ Measured with `target/release/mcp-vol check benchmarks/catalogs/<server>.json --
 | `gitlab` | Classic Archived | 9 | **3.86** | B | 3.68 | 1,017 | $0.61 | **7** | 23 | 3 | `VOL004` (9), `VOL007` (9), `VOL008` (5), **`VOL009` (7)**, `VOL024` (3) |
 | `github` | Classic Archived | 26 | **3.60** | B | **2.83** | 3,129 | $1.88 | **15** | 87 | 0 | **`VOL002` (5)**, `VOL004` (26), `VOL005` (12), `VOL007` (26), `VOL008` (9), **`VOL009` (10)**, `VOL011` (1), `VOL015` (13) |
 
-- **Empirical false-positive calibration (`VOL019`–`VOL024`):** Structural & security rules `VOL019`–`VOL023` produced **0 false positives** across all 115 real official tools; `VOL024` (`info`) isolated exactly **12 genuinely opaque action tools** (`puppeteer_click/evaluate/fill/hover/select`, `create_merge_request`, `create_repository`, `fork_repository` (GitLab), `git_reset`, `maps_geocode`, `maps_reverse_geocode`, `append_insight`) whose prose declares neither an `outputSchema` nor a return contract.
+- **`VOL019`–`VOL024` on real tools:** the structural and security rules `VOL019`–`VOL023` did not fire on any of the 115 official tools. That is a clean result for these servers, not a false-positive rate: a rule that never fires has nothing to be wrong about here. `VOL024` (`info`) isolated exactly **12 genuinely opaque action tools** (`puppeteer_click/evaluate/fill/hover/select`, `create_merge_request`, `create_repository`, `fork_repository` (GitLab), `git_reset`, `maps_geocode`, `maps_reverse_geocode`, `append_insight`) whose prose declares neither an `outputSchema` nor a return contract.
 - **Total wall time:** **81.6 ms** across all 16 cold process spawns, or **36.6 ms** when auditing all **115 tools merged together** as one multi-server catalog.
 - **Merged 115-tool multi-server payload:** **~15,130 tokens** (~$9.08 per 200-turn uncached agent session vs ~$0.95 with stable prompt caching), scoring **3.47 / 5.00 (Tier C)** with **47 errors**, **301 warnings**, **12 info**, and **10 critical `VOL014` collisions**.
 
@@ -74,6 +74,8 @@ Measured via `mcp-vol compare-rankers --tools benchmarks/catalogs/<srv>.json --s
 | `git` (14 tools) | 10 | **100.0%** / 100.0% / `1.0000` / **`1.0000`** | 90.0% / 100.0% / `0.9500` / `0.9631` | 90.0% / 100.0% / `0.9500` / `0.9631` |
 
 > **Key takeaway:** On short, identifier-heavy MCP tool catalogs (`github`, `git`), field-weighted Okapi BM25 (`name > title > description > params`) with canonical verb/noun roots achieves **100.0% Top-1** and **1.0000 NDCG@3**, outperforming cosine TF-IDF and RRF fusion.
+>
+> **Limits:** the 44 queries were written by this project, and the verb/noun canonicalization was developed alongside them. Read these tables as a regression check for the built-in rankers, not as a general routing-accuracy claim; use `gen-eval --adversarial` or your own suite for your catalog.
 
 ---
 

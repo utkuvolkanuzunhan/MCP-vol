@@ -1,7 +1,7 @@
 #![deny(missing_docs)]
 //! # `mcp-vol` — Deterministic MCP Tool Volatility & Selection Auditor
 //!
-//! Zero-LLM, sub-millisecond **MCP tool linter**, **deep JSON Schema walker**, **sibling
+//! Zero-LLM, deterministic **MCP tool linter**, **deep JSON Schema walker**, **sibling
 //! collision analyzer**, **RFC 6902 patch suggester**, and **BM25 / TF-IDF / Hybrid RRF
 //! evaluation harness** designed specifically for **AI coding agents** and Rust (`rmcp`) CI gates.
 //!
