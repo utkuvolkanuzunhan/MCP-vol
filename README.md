@@ -1,6 +1,7 @@
 # mcp-vol
 
 **Clippy / Ruff for MCP tools.** A zero-LLM, deterministic linter and CI gate for Model Context Protocol tool definitions.
+It reads tools straight from Rust, TypeScript, Python and Go source, so you can lint a server **without building or running it**, or point it at a live server.
 It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with **$0 API cost** and the same result on every run.
 
 **[▶ Try it in your browser](https://utkuvolkanuzunhan.github.io/MCP-vol/)**: paste a `tools/list` response or server source and get the score, findings and fix hints instantly. Runs locally in WebAssembly, nothing is uploaded.
@@ -20,6 +21,12 @@ It audits all 16 official MCP reference servers (115 tools) in **36.6 ms**, with
 - **Works on any MCP server:** JSON catalogs, live `stdio` / Streamable HTTP servers, or a zero-build source scan of Rust (`rmcp`), TypeScript, Python and Go.
 - **Fits CI:** SARIF 2.1.0 with `file:line:column`, a drop-in GitHub Action, and RFC 6902 auto-fixes for mechanical defects.
 - **Tiny core:** 3 dependencies (`serde`, `serde_json`, `thiserror`). No LLM SDK, no async runtime, no HTTP client.
+
+Try it on any server you already use, no files needed:
+
+```bash
+npx mcp-vol check --stdio "npx -y @modelcontextprotocol/server-everything" --format text
+```
 
 ```bash
 npx mcp-vol check tools.json --format text           # Node: no install, no Rust toolchain
@@ -51,13 +58,27 @@ When MCP catalogs grow — or when agents mount 4–6 MCP servers simultaneously
 - **97.1%** of public MCP tool descriptions contain at least one quality smell and **56%** fail to state their purpose clearly ([arXiv 2602.14878](https://arxiv.org/html/2602.14878)).
 - **~70%** of public MCP tools omit per-parameter descriptions ([arXiv 2602.18914](https://arxiv.org/abs/2602.18914)).
 - Existing quality scorers (e.g., [Glama TDQS](https://github.com/glama-ai/tool-definition-quality-score)) rely on an LLM judge—great for registries, but slow, costly, and non-deterministic in CI.
-- `mcp-vol` delivers **Clippy / Ruff-speed deterministic checks** across **24 research-backed rules (`VOL001`–`VOL024`)** aligned with the 6-dimension rubric (**Purpose Clarity, Usage Guidelines, Behavioral Transparency, Parameter Semantics, Conciseness, Contextual Completeness**), **zero-build static Rust (`rmcp`) / TypeScript / Python / Go source scanning**, **multi-server composition & deferral planning**, **structural JSON Schema integrity + recursive `$ref` walking**, **mechanical RFC 6902 auto-repair (`fix` / `patch`)**, **prompt-cache drift diffs**, and a **pre-indexed 39.6 µs/query `Bm25Index` + explainability + NDCG@k eval harness** — all with **$0 LLM spend** and **3 core dependencies (`serde`, `serde_json`, `thiserror`)**.
+- `mcp-vol` runs the same kind of checks deterministically: 24 rules (`VOL001`–`VOL024`) mapped to the same 6 dimensions (purpose clarity, usage guidelines, behavioral transparency, parameter semantics, conciseness, contextual completeness), with no LLM calls and 3 core dependencies (`serde`, `serde_json`, `thiserror`).
 
-### Closed-Loop AI Agent Workflow (Built for Agents, Not Hand-Coding)
+### How it compares
+
+There are several good deterministic MCP checkers now. Pick by what you need:
+
+| | mcp-vol | [mcp-assert](https://github.com/blackwell-systems/mcp-assert) | [mcpscore](https://github.com/mcp-box/mcpscore) | [mcp-surface-lint](https://github.com/DLeibner/mcp-surface-lint) |
+|---|---|---|---|---|
+| Needs a running server | No (source scan), or live stdio/HTTP | Yes | Yes | Yes (or a `tools/list` dump) |
+| Reads source code | Rust (`rmcp`), TS, Python, Go | No | No | No |
+| Strongest at | Lint in the PR, `file:line` SARIF, multi-server collisions | Assertions, fuzzing and tests beyond linting | Broadest rule set (144 server rules), editor plugins | Web playground, public server directory |
+| Auto-fix | RFC 6902 patches (7 rules) | `--fix` | Not listed | Not listed |
+| GitHub Action | Yes | Yes | Yes | Threshold flag, no Action |
+
+Based on each project's README on 12 December 2026. If a cell is wrong, please open an issue and it will be corrected.
+
+### Built for AI coding agents
 
 ```mermaid
 flowchart LR
-    A["Source (Rust/TS/Py) or Live MCP (stdio/HTTP)"] --> B["mcp-vol scan / check --compact"]
+    A["Source (Rust/TS/Py/Go) or Live MCP (stdio/HTTP)"] --> B["mcp-vol scan / check --compact"]
     A --> C["mcp-vol compose (Multi-Server Stack)"]
     B -->|Mechanical defects| D["mcp-vol fix / patch (RFC 6902)"]
     B -->|Prose & schema defects| E["mcp-vol plan (worst-tool-first)"]
@@ -66,14 +87,15 @@ flowchart LR
     F --> G["mcp-vol explain & diff (Prompt-Cache Gate) & SARIF 2.1.0"]
 ```
 
-Every API, error, and output is engineered for **AI coding agents writing and executing code** without guesswork:
-- **Zero-boilerplate Rust API (`#![deny(missing_docs)]`):** One-line `use mcp_vol::prelude::*;`, 1-line facades (`audit_json`, `assert_catalog_clean`, `audit_rmcp`, `assert_rmcp_tools_clean`, `scan_path`, `compose_catalogs`, `explain_query`, `compare_rankers`), and `#[diagnostic::on_unimplemented]` compiler hints on [`Ranker`](crates/mcp-vol/src/ranker.rs)
-- **Zero-build multi-language static scanning (`mcp-vol scan ./src`):** Extracts MCP tools directly from **Rust (`rmcp` `#[tool]`)**, **TypeScript/JS (`@modelcontextprotocol/sdk` + Zod)**, **Python (`FastMCP` / `Field`)**, and **Go (`mcp-go` `NewTool` / official go-sdk `mcp.AddTool`)** with exact `file:line:column` **SARIF 2.1.0 `physicalLocation`** annotations for GitHub PR inline diffs
-- **Multi-server stack composition (`mcp-vol compose`):** Parses `claude_desktop_config.json` / `.mcp.json` / `.cursor/mcp.json`, attributes per-server token/USD share, detects cross-server duplicate & semantic collisions, simulates `<server>_` namespacing, and recommends on-demand deferral
-- **Pre-indexed `Bm25Index` + IR diagnostics:** **39.6 µs/query over 1,000 tools (495.6× faster than stateless BM25)**, per-term/per-field `mcp-vol explain`, graded **NDCG@k** & per-tool accuracy, adversarial sibling eval synthesis (`gen-eval --adversarial`), and side-by-side `compare-rankers`
-- **Deterministic RFC 6902 Auto-Fix (`mcp-vol fix` / `mcp-vol patch` / `apply_patches`):** Mechanically repairs `VOL006`, `VOL007`, `VOL016`, `VOL017`, `VOL018`, `VOL020`, and `VOL021` with verified before/after score lift and guaranteed idempotency
-- **Canonical JSON (default)** with `--compact` single-line output, `--max-findings <N>` caps, structured JSON stderr error envelopes, **10 Draft 2020-12 JSON Schemas (`mcp-vol schema ...`)**, **Streamable HTTP (`--http`, with `--header` / `--bearer-token-env` auth and opt-in `https` TLS)** + hardened `--stdio` inspection, **7-tool self-audited `mcp-vol mcp` server (5.00/5.00 Tier A)**, and distroless **`Dockerfile`**
-- **Agent discovery ready out of the box:** ships with [`llms.txt`](llms.txt), [`llms-full.txt`](llms-full.txt), [`context7.json`](context7.json), [`server.json`](server.json), [`skills/mcp-vol-audit/SKILL.md`](skills/mcp-vol-audit/SKILL.md), [`AGENTS.md`](AGENTS.md), and fast prebuilt-binary GitHub Action [`action.yml`](action.yml)
+Outputs are made for agents that write and run code:
+
+- **Rust API:** `use mcp_vol::prelude::*;` and one-line helpers (`audit_json`, `assert_catalog_clean`, `audit_rmcp`, `assert_rmcp_tools_clean`, `scan_path`, `compose_catalogs`, `explain_query`, `compare_rankers`).
+- **Source scan (`mcp-vol scan ./src`):** Rust (`rmcp` `#[tool]`), TypeScript/JS (`@modelcontextprotocol/sdk` + Zod), Python (`FastMCP` / `Field`) and Go (`mcp-go` `NewTool`, official go-sdk `mcp.AddTool`), with `file:line:column` SARIF 2.1.0 locations for inline PR annotations.
+- **Multi-server stacks (`mcp-vol compose`):** reads `claude_desktop_config.json`, `.mcp.json` or `.cursor/mcp.json`, shows each server's share of tool tokens, finds duplicate and overlapping tool names across servers, and suggests which servers to load on demand.
+- **Tool-routing eval:** a pre-indexed BM25 index (about 40 µs per query over 1,000 tools), `mcp-vol explain` for per-term scores, NDCG@k and per-tool accuracy, and `compare-rankers` for your own ranker.
+- **Auto-fix (`mcp-vol fix` / `patch`):** RFC 6902 patches for the mechanical rules (`VOL006`, `VOL007`, `VOL016`, `VOL017`, `VOL018`, `VOL020`, `VOL021`); running a fix twice changes nothing.
+- **Machine-readable everything:** JSON by default, `--compact`, `--max-findings`, JSON error envelopes on stderr, 10 JSON Schemas (`mcp-vol schema ...`), Streamable HTTP with header/bearer auth, a 7-tool `mcp-vol mcp` server, and a distroless `Dockerfile`.
+- **Discovery files:** [`llms.txt`](llms.txt), [`llms-full.txt`](llms-full.txt), [`context7.json`](context7.json), [`server.json`](server.json), [`skills/mcp-vol-audit/SKILL.md`](skills/mcp-vol-audit/SKILL.md), [`AGENTS.md`](AGENTS.md) and the GitHub Action [`action.yml`](action.yml).
 
 ---
 
