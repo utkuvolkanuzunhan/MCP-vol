@@ -280,6 +280,64 @@ fn cli_check_sarif_markdown_plan_eval_diff_and_rules_work() {
 }
 
 #[test]
+fn diff_fail_on_drift_catches_a_changed_tool_with_an_unchanged_score() {
+    let tmp = std::env::temp_dir().join(format!("mcp-vol-drift-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let tool = |desc: &str| {
+        json!({"tools": [{
+            "name": "get_status",
+            "description": desc,
+            "inputSchema": {"type": "object"},
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        }]})
+    };
+    let report_for = |name: &str, catalog: &Value| {
+        let tools = tmp.join(format!("{name}_tools.json"));
+        fs::write(&tools, catalog.to_string()).unwrap();
+        let out = Command::new(bin())
+            .args(["check", tools.to_str().unwrap(), "--fail-on", "none"])
+            .output()
+            .unwrap();
+        let report = tmp.join(format!("{name}.json"));
+        fs::write(&report, &out.stdout).unwrap();
+        report
+    };
+    let base = report_for(
+        "base",
+        &tool("Reads the local cluster status and returns it as JSON."),
+    );
+    let same = report_for(
+        "same",
+        &tool("Reads the local cluster status and returns it as JSON."),
+    );
+    // Same length and quality, different wording: the score does not move, the definition does.
+    let changed = report_for(
+        "changed",
+        &tool("Reads the local cluster health and returns it as JSON."),
+    );
+    let diff = |curr: &std::path::Path, flag: &str| {
+        Command::new(bin())
+            .args([
+                "diff",
+                base.to_str().unwrap(),
+                curr.to_str().unwrap(),
+                flag,
+                "--format",
+                "text",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    assert_eq!(diff(&changed, "--fail-on-regression"), Some(0));
+    assert_eq!(diff(&changed, "--fail-on-drift"), Some(1));
+    assert_eq!(diff(&same, "--fail-on-drift"), Some(0));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn cli_patch_schema_compact_max_findings_and_json_errors() {
     // 1) `mcp-vol schema` for every target
     for target in [

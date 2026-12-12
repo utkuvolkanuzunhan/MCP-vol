@@ -111,6 +111,11 @@ pub fn suggest_patches(catalog: &Catalog, report: &AuditReport) -> PatchSet {
         let tool = &catalog.tools()[tool_idx];
         // Index-addressed so the operations are valid RFC 6902 against `{"tools": [...]}`.
         let ptr_tool = tool_idx.to_string();
+        // `VOL020` / `VOL021` also report a broken `outputSchema`; the patches below only know
+        // how to repair `inputSchema`, so output-schema findings stay manual.
+        if finding.evidence.get("schema").and_then(Value::as_str) == Some("outputSchema") {
+            continue;
+        }
 
         match finding.code.as_str() {
             "VOL006" => {
