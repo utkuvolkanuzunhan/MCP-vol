@@ -174,7 +174,7 @@ pub fn all_rules() -> Vec<RuleMeta> {
             slug: "incompatible-or-broken-input-schema".into(),
             dimension: Dimension::ParameterSemantics,
             default_severity: Severity::Error,
-            summary: "Tool `inputSchema` has a non-object root, a root combinator (`oneOf`/`anyOf`/`allOf`), or an unresolvable/external `$ref`.".into(),
+            summary: "Tool `inputSchema` has a non-object root, a root combinator (`oneOf`/`anyOf`/`allOf`), or an unresolvable/external `$ref`; a declared `outputSchema` has a non-object root or a broken `$ref`.".into(),
             remediation: "Set root `inputSchema.type = \"object\"`, move combinators inside properties, and ensure every `$ref` resolves locally inside `#/$defs`.".into(),
         },
         RuleMeta {
@@ -182,7 +182,7 @@ pub fn all_rules() -> Vec<RuleMeta> {
             slug: "unsatisfiable-schema-constraint".into(),
             dimension: Dimension::ParameterSemantics,
             default_severity: Severity::Error,
-            summary: "Tool `inputSchema` lists a `required` property missing from `properties`, an empty `enum`, or inverted `min`/`max` bounds.".into(),
+            summary: "Tool `inputSchema` (or declared `outputSchema`) lists a `required` property missing from `properties`, an empty `enum`, or inverted `min`/`max` bounds.".into(),
             remediation: "Declare every `required` property in `properties`, populate non-empty `enum` values, and ensure `minimum <= maximum`.".into(),
         },
         RuleMeta {
@@ -1613,6 +1613,14 @@ fn check_vol019(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
             }
         }
     }
+    // Full-schema poisoning: directives can hide in any string the client forwards to the
+    // model, not only in parameter descriptions, so also read schema titles, `default`,
+    // `examples` and `const` values everywhere in `inputSchema`, and the whole `outputSchema`
+    // (its property names included).
+    collect_schema_prose(&tool.input_schema, "inputSchema", 0, &mut texts_to_scan);
+    if let Some(output) = &tool.output_schema {
+        collect_schema_prose(output, "outputSchema", 0, &mut texts_to_scan);
+    }
 
     const HIDDEN_TAG_PATTERNS: &[&str] = &[
         "<!--",
@@ -1693,6 +1701,71 @@ fn check_vol019(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &mut Vec<Findin
         source_location: None,
         source_server: None,
     });
+}
+
+/// Collects every model-visible string of a JSON Schema for `VOL019`: `description`, `title`,
+/// `default`, `examples`, `const` and `enum` strings at any depth, plus property names (as
+/// identifiers). Stops at a fixed depth so a pathological schema cannot recurse unbounded.
+fn collect_schema_prose(
+    node: &serde_json::Map<String, Value>,
+    field: &'static str,
+    depth: usize,
+    out: &mut Vec<(&'static str, bool, String)>,
+) {
+    const MAX_DEPTH: usize = 64;
+    if depth > MAX_DEPTH {
+        return;
+    }
+    for (key, value) in node {
+        match key.as_str() {
+            "description" | "title" | "default" | "examples" | "const" | "enum" => {
+                push_strings(value, field, depth, out);
+            }
+            "properties" | "patternProperties" | "$defs" | "definitions" => {
+                if let Some(map) = value.as_object() {
+                    for (name, sub) in map {
+                        if key == "properties" {
+                            out.push((field, true, name.clone()));
+                        }
+                        if let Some(sub) = sub.as_object() {
+                            collect_schema_prose(sub, field, depth + 1, out);
+                        }
+                    }
+                }
+            }
+            _ => match value {
+                Value::Object(sub) => collect_schema_prose(sub, field, depth + 1, out),
+                Value::Array(items) => {
+                    for sub in items.iter().filter_map(Value::as_object) {
+                        collect_schema_prose(sub, field, depth + 1, out);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+/// Every string inside a schema value (`"text"`, `["a", "b"]`, `{"k": "v"}` examples).
+fn push_strings(
+    value: &Value,
+    field: &'static str,
+    depth: usize,
+    out: &mut Vec<(&'static str, bool, String)>,
+) {
+    if depth > 64 {
+        return;
+    }
+    match value {
+        Value::String(s) => out.push((field, false, s.clone())),
+        Value::Array(items) => items
+            .iter()
+            .for_each(|v| push_strings(v, field, depth + 1, out)),
+        Value::Object(map) => map
+            .values()
+            .for_each(|v| push_strings(v, field, depth + 1, out)),
+        _ => {}
+    }
 }
 
 /// Unicode tag block (U+E0000-U+E007F): invisible copies of ASCII that some models read
@@ -1868,6 +1941,13 @@ fn check_vol020_vol021_vol023(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &
         });
     }
 
+    // VOL020 / VOL021 on a declared `outputSchema`: MCP requires an object-typed output
+    // schema, and clients validate `structuredContent` against it, so a broken one makes
+    // every call fail on the client side.
+    if let Some(output) = tool.output_schema.as_ref().filter(|s| !s.is_empty()) {
+        check_output_schema_integrity(tool, output, disabled, out);
+    }
+
     // VOL023: excessive parameter count (>12), nesting depth (>4), or a `$ref` graph so
     // entangled that expanding it exhausts the schema walker's node budget.
     if !disabled.contains("VOL023") {
@@ -1908,6 +1988,105 @@ fn check_vol020_vol021_vol023(tool: &ToolSpec, disabled: &BTreeSet<&str>, out: &
                 source_server: None,
             });
         }
+    }
+}
+
+/// `VOL020` (non-object root, broken `$ref`) and `VOL021` (unsatisfiable constraints) for a
+/// non-empty `outputSchema`. Root combinators are not reported here: the MCP spec only asks
+/// output schemas to be object-typed. Findings carry `"schema": "outputSchema"` in their
+/// evidence so patch suggestion never applies an `inputSchema` fix to them.
+fn check_output_schema_integrity(
+    tool: &ToolSpec,
+    output: &serde_json::Map<String, Value>,
+    disabled: &BTreeSet<&str>,
+    out: &mut Vec<Finding>,
+) {
+    let integrity = inspect_schema_integrity(output);
+    let pointer = format!("/tools/{}/outputSchema", escape_pointer(&tool.name));
+
+    if !disabled.contains("VOL020")
+        && (integrity.root_not_object || !integrity.broken_refs.is_empty())
+    {
+        let mut reasons = Vec::new();
+        if integrity.root_not_object {
+            reasons.push("root `outputSchema` does not declare `\"type\": \"object\"`".to_string());
+        }
+        if !integrity.broken_refs.is_empty() {
+            reasons.push(format!(
+                "unresolvable or external `$ref`: {}",
+                integrity.broken_refs.join(", ")
+            ));
+        }
+        out.push(Finding {
+            code: "VOL020".into(),
+            slug: "incompatible-or-broken-input-schema".into(),
+            severity: Severity::Error,
+            dimension: Dimension::ParameterSemantics,
+            tool: tool.name.clone(),
+            related_tool: None,
+            json_pointer: pointer.clone(),
+            message: format!(
+                "Tool '{}' has an incompatible or broken `outputSchema`: {}. MCP clients validate `structuredContent` against it, so its results can be rejected.",
+                tool.name,
+                reasons.join("; ")
+            ),
+            evidence: json!({
+                "schema": "outputSchema",
+                "root_not_object": integrity.root_not_object,
+                "broken_refs": integrity.broken_refs,
+            }),
+            fix_hint: format!(
+                "Give '{}' an `outputSchema` with `\"type\": \"object\"` at the root that resolves every `$ref` locally under `#/$defs`, or remove the `outputSchema`.",
+                tool.name
+            ),
+            source_location: None,
+            source_server: None,
+        });
+    }
+
+    if !disabled.contains("VOL021")
+        && (!integrity.dangling_required.is_empty() || !integrity.invalid_constraints.is_empty())
+    {
+        let mut details = Vec::new();
+        if !integrity.dangling_required.is_empty() {
+            let names: Vec<String> = integrity
+                .dangling_required
+                .iter()
+                .map(|(_, prop)| prop.clone())
+                .collect();
+            details.push(format!(
+                "`required` references undeclared property/properties: {}",
+                names.join(", ")
+            ));
+        }
+        for (path, reason) in &integrity.invalid_constraints {
+            details.push(format!("`{path}` has {reason}"));
+        }
+        out.push(Finding {
+            code: "VOL021".into(),
+            slug: "unsatisfiable-schema-constraint".into(),
+            severity: Severity::Error,
+            dimension: Dimension::ParameterSemantics,
+            tool: tool.name.clone(),
+            related_tool: None,
+            json_pointer: pointer,
+            message: format!(
+                "Tool '{}' declares unsatisfiable `outputSchema` constraint(s): {}. No result can validate against it.",
+                tool.name,
+                details.join("; ")
+            ),
+            evidence: json!({
+                "schema": "outputSchema",
+                "dangling_required": integrity.dangling_required.iter().map(|(p, n)| json!({"pointer": p, "property": n})).collect::<Vec<_>>(),
+                "invalid_constraints": integrity.invalid_constraints.iter().map(|(p, r)| json!({"path": p, "reason": r})).collect::<Vec<_>>(),
+            }),
+            fix_hint: format!(
+                "Fix the `outputSchema` of '{}': declare every `required` field in `properties`, remove empty `enum` lists, and ensure `minimum <= maximum`.",
+                tool.name
+            ),
+            source_location: None,
+            source_server: None,
+        });
     }
 }
 

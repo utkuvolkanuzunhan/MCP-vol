@@ -177,6 +177,9 @@ mcp-vol schema compose
 # Detect quality regressions & LLM prompt-cache-busting schema mutations between commits
 mcp-vol diff baseline.json current.json --fail-on-regression --format markdown
 
+# Pin the approved tool surface: fail when any tool is added, removed or its definition changes
+mcp-vol diff baseline.json current.json --fail-on-drift --format text
+
 # Self-audit mcp-vol's own 7-tool MCP server (scores 5.00/5.00 Tier A)
 mcp-vol check --stdio "mcp-vol mcp" --fail-on info --format text
 
@@ -337,9 +340,9 @@ Using the badge in a public project? You can add it to [`USED_BY.md`](USED_BY.md
 | `VOL016` | Contextual Completeness | `warn` | `empty-or-untyped-output-schema` | Declared `outputSchema` is an empty `{"type":"object"}` stub |
 | `VOL017` | Contextual Completeness | `warn` | `inconsistent-naming-convention` | Violates MCP SEP-986 charset or mixes `snake_case`/`camelCase`/`kebab-case` |
 | `VOL018` | Behavioral Transparency | `warn` | `unbounded-list-or-search` | List/search/query tool lacks pagination/limit param and states no result cap |
-| `VOL019` | Behavioral Transparency | `error` | `coercive-routing-or-hidden-directive` | Hidden zero-width/BiDi/tag-block Unicode, XML/HTML directives, or coercive routing overrides (caps Behavior to 1.0) |
-| `VOL020` | Parameter Semantics | `error` | `incompatible-or-broken-input-schema` | Non-object root `inputSchema`, root `oneOf`/`anyOf`/`allOf`, or external/unresolvable `$ref` |
-| `VOL021` | Parameter Semantics | `error` | `unsatisfiable-schema-constraint` | `required` references undeclared property, empty `enum: []`, or inverted min/max bounds |
+| `VOL019` | Behavioral Transparency | `error` | `coercive-routing-or-hidden-directive` | Hidden zero-width/BiDi/tag-block Unicode, XML/HTML directives, or coercive routing overrides anywhere the model reads: name, title, description, and every `inputSchema` / `outputSchema` description, title, enum, default, example and property name (caps Behavior to 1.0) |
+| `VOL020` | Parameter Semantics | `error` | `incompatible-or-broken-input-schema` | Non-object root `inputSchema`, root `oneOf`/`anyOf`/`allOf`, or external/unresolvable `$ref`; also a declared `outputSchema` with a non-object root or broken `$ref` |
+| `VOL021` | Parameter Semantics | `error` | `unsatisfiable-schema-constraint` | `required` references undeclared property, empty `enum: []`, or inverted min/max bounds (in `inputSchema` or a declared `outputSchema`) |
 | `VOL022` | Contextual Completeness | `warn` | `duplicate-or-placeholder-description` | Unfinished `TODO`/`TBD`/`{{template}}` placeholders or verbatim duplicate descriptions across distinct tools |
 | `VOL023` | Conciseness | `warn` | `excessive-schema-complexity` | Over-complex `inputSchema` (>12 parameters or >4 nesting depth) harming model argument accuracy |
 | `VOL024` | Behavioral Transparency | `info` | `missing-return-contract` | Tool declares neither a typed `outputSchema` nor a prose return/output contract |

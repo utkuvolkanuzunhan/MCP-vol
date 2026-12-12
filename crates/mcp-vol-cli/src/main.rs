@@ -418,6 +418,13 @@ enum Commands {
         /// Exit with code 1 if quality score dropped or new errors were introduced.
         #[arg(long)]
         fail_on_regression: bool,
+
+        /// Exit with code 1 if any tool was added, removed, or changed its wire definition
+        /// (name, description, schemas, annotations) since the baseline, even when the score
+        /// stayed the same. Pins an approved tool surface in CI, so a silent change (a
+        /// "rug pull") needs a reviewed baseline update.
+        #[arg(long)]
+        fail_on_drift: bool,
     },
 
     /// Scaffold `.mcp-vol.json` (and optional Rust `rmcp` CI gate test) in a repository.
@@ -1329,6 +1336,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             current,
             format,
             fail_on_regression,
+            fail_on_drift,
         } => {
             let base_raw = fs::read_to_string(&baseline).map_err(|e| {
                 CliErr::new(
@@ -1375,7 +1383,10 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             };
             outln!("{rendered}");
 
-            if fail_on_regression && diff.regressed {
+            let drifted = !diff.added_tools.is_empty()
+                || !diff.removed_tools.is_empty()
+                || !diff.modified_tools.is_empty();
+            if (fail_on_regression && diff.regressed) || (fail_on_drift && drifted) {
                 Ok(ExitCode::from(1))
             } else {
                 Ok(ExitCode::SUCCESS)
