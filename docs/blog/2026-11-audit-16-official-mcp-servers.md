@@ -43,9 +43,9 @@ Real agents rarely run one MCP server. So we composed realistic stacks with `mcp
 **DevOps stack** (`github` + `gitlab` + `slack` + `redis` + `sentry` + `postgres`, 49 tools, ~5,355 tokens):
 
 - **8 exact duplicate tool names** between `github` and `gitlab`: `create_branch`, `create_issue`, `create_or_update_file`, `create_repository`, `fork_repository`, `get_file_contents`, `push_files`, `search_repositories`.
-- **3 semantic overlaps**, for example `gitlab::create_merge_request` ↔ `github::merge_pull_request`.
+- **1 semantic overlap**: `gitlab::create_merge_request` ↔ `github::merge_pull_request`.
 - `github` alone takes **58.4%** of the stack's tool context (3,129 tokens).
-- Simulating `<server>_` namespacing removes all 8 exact duplicates and lifts the combined score from **3.28 (Tier C) to 3.57 (Tier B)**.
+- Simulating `<server>_` namespacing removes all 8 exact duplicates (combined score 3.56 → 3.57, Tier B; re-measured with v0.2.1).
 
 **Coding agent stack** (`filesystem` + `git` + `github` + `memory` + `fetch` + `sequentialthinking`, 67 tools, ~10,597 tokens):
 
