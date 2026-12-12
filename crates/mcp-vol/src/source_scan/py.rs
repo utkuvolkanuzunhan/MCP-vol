@@ -842,7 +842,15 @@ fn function_return(
     let body_start = src[colon..].find('\n').map(|r| colon + r + 1)?;
     let mut body_indent = None;
     let mut found = None;
-    for (s, e) in line_spans(&src[body_start..]) {
+    // Lazily, line by line: the body ends at the first dedent, so collecting every line up
+    // to the end of the file for each `def` made files with thousands of functions quadratic.
+    let mut offset = 0usize;
+    for raw in src[body_start..].split('\n') {
+        let (s, e) = (offset, offset + raw.len());
+        offset = e + 1;
+        if !super::budget::tick() {
+            break;
+        }
         let line = &src[body_start + s..body_start + e];
         let t = line.trim_start();
         if t.is_empty() {
@@ -1010,22 +1018,7 @@ fn string_literal_at(s: &str, start: usize) -> Option<(&str, usize)> {
 }
 
 fn unescape(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('\n') | None => {}
-            Some(other) => out.push(other),
-        }
-    }
-    out
+    super::decode_escapes(body, super::EscapeFlavor::Py)
 }
 
 /// Index of the bracket closing the one at `open` (`(`, `[` or `{`), skipping strings.
@@ -1034,9 +1027,16 @@ fn find_balanced(s: &str, open: usize) -> Option<usize> {
     let mut depth = 0i32;
     let mut i = open;
     while i < bytes.len() {
+        if !super::budget::tick() {
+            return None;
+        }
         match bytes[i] {
             b'"' | b'\'' => {
-                i = string_literal_at(s, i).map_or(bytes.len(), |(_, e)| e);
+                let end = string_literal_at(s, i).map_or(bytes.len(), |(_, e)| e);
+                if !super::budget::spend(end - i) {
+                    return None;
+                }
+                i = end;
                 continue;
             }
             b'(' | b'[' | b'{' => depth += 1,
@@ -1091,6 +1091,9 @@ fn top_level_find(s: &str, needle: u8) -> Option<usize> {
     let mut depth = 0i32;
     let mut i = 0usize;
     while i < bytes.len() {
+        if !super::budget::tick() {
+            return None;
+        }
         match bytes[i] {
             b'"' | b'\'' => {
                 i = string_literal_at(s, i).map_or(bytes.len(), |(_, e)| e);
@@ -1226,6 +1229,9 @@ fn dotted_name(s: &str, start: usize) -> (usize, &str) {
 fn next_def(src: &str, mut pos: usize) -> Option<usize> {
     let bytes = src.as_bytes();
     loop {
+        if !super::budget::tick() {
+            return None;
+        }
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
@@ -1258,7 +1264,8 @@ fn docstring_after(src: &str, after_params: usize) -> Option<String> {
         return None;
     }
     let (raw, _) = string_literal_at(src, pos + prefix_len)?;
-    let text = if prefix_len > 0 {
+    // Only an `r` prefix makes a docstring raw; `u"""..."""` still decodes escapes.
+    let text = if body[..prefix_len].contains(['r', 'R']) {
         raw.to_string()
     } else {
         unescape(raw)

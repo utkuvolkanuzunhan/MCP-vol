@@ -500,22 +500,14 @@ impl Eval<'_> {
         while i < bytes.len() {
             match bytes[i] {
                 b'\\' => {
-                    out.push_str(&body[lit_start..i]);
-                    if let Some(c) = body[i + 1..].chars().next() {
-                        out.push(match c {
-                            'n' => '\n',
-                            't' => '\t',
-                            'r' => '\r',
-                            other => other,
-                        });
-                        i += 1 + c.len_utf8();
-                    } else {
-                        i += 1;
-                    }
-                    lit_start = i;
+                    // Skip the escaped char (so `\${` is literal); the segment is decoded below.
+                    i += 1 + body[i + 1..].chars().next().map_or(0, char::len_utf8);
                 }
                 b'$' if bytes.get(i + 1) == Some(&b'{') => {
-                    out.push_str(&body[lit_start..i]);
+                    out.push_str(&super::decode_escapes(
+                        &body[lit_start..i],
+                        super::EscapeFlavor::Js,
+                    ));
                     let end = find_balanced(body, i + 1, b'{', b'}').unwrap_or(bytes.len() - 1);
                     out.push_str(&self.interpolated(&body[i + 2..end], depth + 1)?);
                     i = end + 1;
@@ -524,7 +516,10 @@ impl Eval<'_> {
                 _ => i += 1,
             }
         }
-        out.push_str(&body[lit_start.min(body.len())..]);
+        out.push_str(&super::decode_escapes(
+            &body[lit_start.min(body.len())..],
+            super::EscapeFlavor::Js,
+        ));
         Some(out)
     }
 
@@ -1354,6 +1349,9 @@ fn template_end(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut i = 1usize;
     while i < bytes.len() {
+        if !super::budget::tick() {
+            return None;
+        }
         match bytes[i] {
             b'\\' => i += 2,
             b'`' => return Some(i),
@@ -1375,7 +1373,7 @@ fn full_string_literal(e: &str) -> Option<String> {
     if skip_simple_string(e.as_bytes(), 0) != e.len() {
         return None;
     }
-    super::parse_quoted_string(e)
+    super::parse_quoted_string(e, super::EscapeFlavor::Js)
 }
 
 /// The first top-level argument of an argument list (drops a trailing comma).
@@ -1429,6 +1427,9 @@ fn last_top_level(s: &str, needle: &str) -> Option<usize> {
     let mut i = 0usize;
     let mut found = None;
     while i < bytes.len() {
+        if !super::budget::tick() {
+            return found;
+        }
         match bytes[i] {
             b'"' | b'\'' => {
                 i = skip_simple_string(bytes, i);
@@ -1456,6 +1457,9 @@ fn split_top_level_op<'s>(s: &'s str, op: &str) -> Vec<&'s str> {
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
+        if !super::budget::tick() {
+            break;
+        }
         match bytes[i] {
             b'"' | b'\'' => {
                 i = skip_simple_string(bytes, i);
@@ -1687,6 +1691,9 @@ fn enclosing_object_start(src: &str, pos: usize, in_literal: &[bool]) -> Option<
     let mut depth = 0i32;
     let mut i = pos;
     while i > 0 {
+        if !super::budget::tick() {
+            return None;
+        }
         i -= 1;
         if in_literal.get(i).copied().unwrap_or(false) {
             continue;
@@ -1735,7 +1742,7 @@ fn object_entries(obj: &str) -> Vec<(String, String)> {
         }
         let (key, rest) = if entry.starts_with(['"', '\'']) {
             let end = skip_simple_string(entry.as_bytes(), 0);
-            let Some(k) = super::parse_quoted_string(&entry[..end]) else {
+            let Some(k) = super::parse_quoted_string(&entry[..end], super::EscapeFlavor::Js) else {
                 continue;
             };
             (k, entry[end..].trim_start())
@@ -1961,6 +1968,9 @@ fn last_return(body: &str) -> Option<String> {
     let mut i = 0usize;
     let mut found = None;
     while i < bytes.len() {
+        if !super::budget::tick() {
+            return found;
+        }
         match bytes[i] {
             b'"' | b'\'' => {
                 i = skip_simple_string(bytes, i);
