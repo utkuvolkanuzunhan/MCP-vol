@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Broken source no longer keeps its score:** the static scanner is forgiving, so a deleted `)`, `}`, quote or Python `:` often extracted the same tools and showed the same score for code that cannot run. A new syntax sanity check (`check_source_syntax`, `SourceScanReport::syntax_issues`) reports the first unbalanced bracket, unclosed string, template, regex, raw string or comment, or Python `def`/`class` header without `:`. The playground then withholds the score ("—", FAIL) and names the line; `mcp-vol scan` prints a warning per broken file. It tokenizes strings, comments and literals of each language and stays silent on valid code (the test suite checks the whole repository); JSX/TSX files are not checked.
+
 ## [0.2.0] - 2026-11-30
 
 ### Upgrading from 0.1

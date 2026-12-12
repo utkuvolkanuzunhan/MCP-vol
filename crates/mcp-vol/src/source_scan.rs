@@ -10,6 +10,9 @@ use crate::model::{Catalog, SourceLocation, ToolHints, ToolSpec, SCHEMA_VERSION}
 
 mod js;
 mod py;
+mod syntax;
+
+pub use syntax::{check_source_syntax, SyntaxIssue};
 
 /// Source language supported by [`scan_source_str`] and [`scan_path`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -65,6 +68,12 @@ pub struct SourceScanReport {
     pub by_language: BTreeMap<String, usize>,
     /// Extracted tool specifications (each carrying exact [`SourceLocation`]).
     pub tools: Vec<ToolSpec>,
+    /// Structural problems (unbalanced brackets, unclosed strings or comments) found in the
+    /// scanned files, at most one per file. Tools extracted from such a file may be incomplete
+    /// or wrong, and the file would not compile or run as written. JSX/TSX files are not
+    /// checked, because their markup text is not code.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub syntax_issues: Vec<SyntaxIssue>,
 }
 
 impl SourceScanReport {
@@ -111,9 +120,17 @@ pub fn scan_path(path: &Path) -> Result<SourceScanReport> {
     }
 
     let cwd = std::env::current_dir().ok();
+    let mut syntax_issues = Vec::new();
     for (file_path, lang, content) in sources {
         files_scanned += 1;
         let display_path = display_path(&file_path, cwd.as_deref());
+        let is_markup = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tsx") || e.eq_ignore_ascii_case("jsx"));
+        if !is_markup {
+            syntax_issues.extend(check_source_syntax(&display_path, &content, lang));
+        }
 
         let extracted = if lang == SourceLanguage::TypeScript {
             let _budget = budget::start(content.len());
@@ -133,6 +150,7 @@ pub fn scan_path(path: &Path) -> Result<SourceScanReport> {
         tools_discovered: tools.len(),
         by_language,
         tools,
+        syntax_issues,
     })
 }
 

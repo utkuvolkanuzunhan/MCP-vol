@@ -15,8 +15,8 @@
 //! The pure-Rust entry point [`run`] is what the exports call, so it is unit tested on the host.
 
 use mcp_vol::{
-    apply_patches, scan_source_str, suggest_patches, AuditConfig, Auditor, Catalog,
-    PatchConfidence, SourceLanguage,
+    apply_patches, check_source_syntax, scan_source_str, suggest_patches, AuditConfig, Auditor,
+    Catalog, PatchConfidence, SourceLanguage,
 };
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -45,6 +45,7 @@ pub fn run(mode: u32, input: &str) -> String {
 }
 
 fn run_inner(mode: u32, input: &str) -> Result<Value, String> {
+    let mut syntax_issues = Vec::new();
     let catalog = match mode {
         MODE_TOOLS_JSON => Catalog::from_mcp_json(input).map_err(|e| e.to_string())?,
         MODE_RUST | MODE_TYPESCRIPT | MODE_PYTHON | MODE_GO => {
@@ -54,16 +55,29 @@ fn run_inner(mode: u32, input: &str) -> Result<Value, String> {
                 MODE_PYTHON => ("playground.py", SourceLanguage::Python),
                 _ => ("playground.go", SourceLanguage::Go),
             };
+            syntax_issues = check_source_syntax(file, input, language);
             Catalog::new(scan_source_str(file, input, language))
         }
         other => return Err(format!("unknown mode {other}")),
     };
     if catalog.is_empty() {
-        return Err("No MCP tools found in the input.".to_string());
+        return Err(match syntax_issues.first() {
+            Some(issue) => format!(
+                "No MCP tools found, and the source has a syntax error at line {}, column {}: {}.",
+                issue.line, issue.column, issue.message
+            ),
+            None => "No MCP tools found in the input.".to_string(),
+        });
     }
 
     let config = AuditConfig::default();
-    let report = Auditor::new(config.clone()).audit(&catalog);
+    let mut report = Auditor::new(config.clone()).audit(&catalog);
+    // A source that does not parse cannot run, so its score means nothing: the gate fails and
+    // the result says the score is not valid instead of showing the same number as before.
+    let score_valid = syntax_issues.is_empty();
+    if !score_valid {
+        report.summary.passed = false;
+    }
     let patches = suggest_patches(&catalog, &report);
     let (fixed, apply) = apply_patches(&catalog, &config, PatchConfidence::High);
     let fixed_catalog: Value = fixed
@@ -75,6 +89,8 @@ fn run_inner(mode: u32, input: &str) -> Result<Value, String> {
     Ok(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
+        "score_valid": score_valid,
+        "syntax_issues": syntax_issues,
         "extracted_catalog": if mode == MODE_TOOLS_JSON { Value::Null } else {
             catalog.to_mcp_json().ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
         },
@@ -183,6 +199,49 @@ mod tests {
         assert_eq!(out["ok"], true, "{out}");
         assert_eq!(out["report"]["summary"]["tool_count"], 1);
         assert!(out["extracted_catalog"]["tools"].is_array());
+    }
+
+    #[test]
+    fn broken_source_invalidates_the_score() {
+        let good = "from mcp.server.fastmcp import FastMCP\nmcp = FastMCP('x')\n\n@mcp.tool()\ndef get_weather(city: str) -> str:\n    \"\"\"Gets the weather.\"\"\"\n    return city\n";
+        let ok = parse(&run(MODE_PYTHON, good));
+        assert_eq!(ok["score_valid"], true, "{ok}");
+        assert!(ok["syntax_issues"].as_array().unwrap().is_empty());
+
+        // A deleted bracket, quote or colon often still extracts the same tool, so the score
+        // alone would not move; the result must say the source is broken (or refuse it).
+        let assert_flagged = |mode: u32, src: &str| {
+            let out = parse(&run(mode, src));
+            if out["ok"] == true {
+                assert_eq!(out["score_valid"], false, "{out}");
+                assert_eq!(out["report"]["summary"]["passed"], false, "{out}");
+                assert_eq!(out["syntax_issues"].as_array().unwrap().len(), 1, "{out}");
+            } else {
+                assert!(
+                    out["error"].as_str().unwrap().contains("syntax error"),
+                    "{out}"
+                );
+            }
+        };
+        assert_flagged(MODE_PYTHON, &good.replace("city: str)", "city: str"));
+        assert_flagged(MODE_PYTHON, &good.replace("-> str:", "-> str"));
+        assert_flagged(MODE_PYTHON, &good.replace("FastMCP('x')", "FastMCP('x)"));
+        let ts = "server.registerTool(\"ping\", { description: \"Checks that the server is alive.\", inputSchema: {} }, async () => ({ content: [] }));\n";
+        assert_eq!(parse(&run(MODE_TYPESCRIPT, ts))["score_valid"], true);
+        assert_flagged(MODE_TYPESCRIPT, &ts.replacen("}));", "});", 1));
+        assert_flagged(
+            MODE_TYPESCRIPT,
+            &ts.replacen("inputSchema: {}", "inputSchema: {", 1),
+        );
+        assert_flagged(MODE_TYPESCRIPT, &ts.replacen("alive.\"", "alive.", 1));
+    }
+
+    #[test]
+    fn tools_json_mode_has_no_syntax_issues() {
+        let input =
+            r#"[{"name":"ping","description":"Checks liveness.","inputSchema":{"type":"object"}}]"#;
+        let out = parse(&run(MODE_TOOLS_JSON, input));
+        assert_eq!(out["score_valid"], true);
     }
 
     #[test]
