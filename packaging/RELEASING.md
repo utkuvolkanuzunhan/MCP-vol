@@ -4,8 +4,10 @@ Pushing a `v*` tag runs `.github/workflows/release.yml`:
 
 1. Builds six binaries (Linux x64 glibc, Linux x64/arm64 static musl, macOS x64/arm64, Windows x64) with the `https` feature.
 2. Creates the GitHub Release with the archives and `.sha256` files.
-3. Publishes to npm (`mcp-vol` + `mcp-vol-<os>-<cpu>`) when the `NPM_TOKEN` secret exists.
-4. Publishes binary wheels to PyPI (`mcp-vol`) when the `PUBLISH_PYPI` variable is `true`.
+3. Publishes to npm (`mcp-vol` + `@vthepro/mcp-vol-<os>-<cpu>`) via trusted publishing when the `PUBLISH_NPM` variable is `true`.
+4. Publishes binary wheels to PyPI (`mcp-vol`) via trusted publishing when the `PUBLISH_PYPI` variable is `true`.
+
+Neither job uses a token or a 2FA code: both registries accept the workflow's GitHub OIDC identity.
 
 npm and PyPI jobs skip versions that are already published, so re-running a failed release is safe.
 
@@ -17,19 +19,18 @@ npm and PyPI jobs skip versions that are already published, so re-running a fail
 
 ## One-time setup
 
-### npm
+Run `bash packaging/setup_trusted_publishing.sh` on a machine where `npm login` (package owner) and
+`gh auth login` (repository admin) are done. It needs npm >= 11.15.0 (`npm trust`) and:
 
-1. Create an npm account (or sign in) at <https://www.npmjs.com>.
-2. Create a **granular access token** (Access Tokens → Generate New Token → Granular): permissions *Read and write*, packages *All packages* (the names do not exist yet), and tick *Bypass two-factor authentication* so CI can publish.
-3. Add it to the repository as the `NPM_TOKEN` secret (Settings → Secrets and variables → Actions → New repository secret).
-4. Optional, after the first release: on each package's npm settings page, add this repository as a *Trusted Publisher* and remove the token.
+1. Adds this repository's `release.yml` as the npm trusted publisher of all six packages with
+   `--allow-publish` (direct publish, so no staged-package approval). The first call asks for the npm
+   2FA code once; tick *skip two-factor authentication for the next 5 minutes* and the rest need none.
+2. Creates the `pypi` GitHub environment and sets `PUBLISH_NPM=true` and `PUBLISH_PYPI=true`.
+3. Prints the PyPI pending-publisher values: project `mcp-vol`, owner `utkuvolkanuzunhan`, repository
+   `MCP-vol`, workflow `release.yml`, environment `pypi` (form at <https://pypi.org/manage/account/publishing/>).
 
-### PyPI
-
-1. Sign in at <https://pypi.org> and open *Your projects → Publishing → Add a new pending publisher* (GitHub).
-2. Fill in: PyPI project name `mcp-vol`, owner `utkuvolkanuzunhan`, repository `MCP-vol`, workflow `release.yml`, environment `pypi`.
-3. In the GitHub repository create the `pypi` environment (Settings → Environments → New environment).
-4. Add the repository variable `PUBLISH_PYPI` = `true` (Settings → Secrets and variables → Actions → Variables).
+npm expires a trusted publisher that has not published within 2 days, so run the script right before
+pushing the next `v*` tag. The first npm package must exist before trust can be added (all six do since 0.2.1).
 
 ### MCP Registry
 
