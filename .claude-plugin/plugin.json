@@ -1,6 +1,6 @@
 {
   "name": "mcp-vol",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Deterministic, zero-LLM linter for MCP tool definitions: audit tools from Rust, TypeScript, Python and Go source or a live server, get file:line findings and fix hints, and check multi-server stacks for name collisions.",
   "author": {
     "name": "utkuvolkanuzunhan",

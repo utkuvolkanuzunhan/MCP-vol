@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-13
+
+### Fixed
+- **npm install:** the 0.2.0 npm publish stopped when npm's spam filter rejected the unscoped `mcp-vol-win32-x64` name, so `npx mcp-vol` was not available. Platform binaries now ship as scoped packages (`@vthepro/mcp-vol-linux-x64`, `-linux-arm64`, `-darwin-x64`, `-darwin-arm64`, `-win32-x64`); the `mcp-vol` launcher and its optional dependencies use the new names. No change in the linter itself.
+
 ## [0.2.0] - 2026-12-13
 
 ### Upgrading from 0.1
@@ -177,6 +182,7 @@ Hardening from the December 12 security review:
 - **AI Discovery & Ecosystem Integration:** Ships with `llms.txt`, `llms-full.txt`, `context7.json`, official MCP Registry `server.json`, `skills/mcp-vol-audit/SKILL.md`, `AGENTS.md`, prebuilt-binary Composite GitHub Action (`action.yml` supporting `scan`, `file`, `stdio`, `http`), and cross-platform Release workflow (`release.yml`).
 - **Reproducible real-world benchmark:** 16 official MCP reference servers (115 tools), 2 multi-server stacks (Coding Agent & DevOps), 4 selection eval suites (44 queries with NDCG@3), and 1,000-tool `Bm25Index` scale benchmark in `benchmarks/REPORT.md`.
 
-[Unreleased]: https://github.com/utkuvolkanuzunhan/MCP-vol/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/utkuvolkanuzunhan/MCP-vol/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/utkuvolkanuzunhan/MCP-vol/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/utkuvolkanuzunhan/MCP-vol/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/utkuvolkanuzunhan/MCP-vol/releases/tag/v0.1.0

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Thin launcher for the native mcp-vol binary.
 //
-// npm installs exactly one of the `mcp-vol-<os>-<cpu>` optional dependencies
+// npm installs exactly one of the `@vthepro/mcp-vol-<os>-<cpu>` optional dependencies
 // (selected by their `os` / `cpu` fields); this script finds it and execs the
 // binary with stdio passed straight through, so `npx mcp-vol mcp` works as a
 // stdio MCP server. Set MCP_VOL_BINARY to use a binary from somewhere else.
@@ -14,7 +14,7 @@ function binaryPath() {
   if (process.env.MCP_VOL_BINARY) {
     return process.env.MCP_VOL_BINARY;
   }
-  const pkg = `mcp-vol-${process.platform}-${process.arch}`;
+  const pkg = `@vthepro/mcp-vol-${process.platform}-${process.arch}`;
   const exe = process.platform === "win32" ? "mcp-vol.exe" : "mcp-vol";
   try {
     return require.resolve(`${pkg}/bin/${exe}`);

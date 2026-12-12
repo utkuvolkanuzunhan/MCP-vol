@@ -103,8 +103,19 @@ TARGETS = [
 ZIP_DATE = (1980, 1, 1, 0, 0, 0)
 
 
-def npm_platform_name(row: dict) -> str:
+# Platform packages live under the maintainer's npm scope: npm's spam filter rejected the
+# unscoped `mcp-vol-win32-x64` name on the first 0.2.0 publish (E403), and scoped names
+# are the usual pattern for per-platform binaries (`@esbuild/linux-x64`).
+NPM_SCOPE = "@vthepro"
+
+
+def npm_platform_dir(row: dict) -> str:
+    """Directory name for a platform package inside the npm output folder."""
     return f"{NAME}-{row['npm_os']}-{row['npm_cpu']}"
+
+
+def npm_platform_name(row: dict) -> str:
+    return f"{NPM_SCOPE}/{npm_platform_dir(row)}"
 
 
 def pep440(version: str) -> str:
@@ -173,7 +184,7 @@ def build_npm(version: str, artifacts: Path, out: Path, allow_missing: bool) -> 
     written = []
     for row, data in binaries:
         name = npm_platform_name(row)
-        pkg_dir = out / name
+        pkg_dir = out / npm_platform_dir(row)
         (pkg_dir / "bin").mkdir(parents=True)
         exe_path = pkg_dir / "bin" / row["exe"]
         exe_path.write_bytes(data)
