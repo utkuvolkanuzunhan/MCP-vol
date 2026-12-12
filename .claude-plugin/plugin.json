@@ -1,0 +1,22 @@
+{
+  "name": "mcp-vol",
+  "version": "0.2.0",
+  "description": "Deterministic, zero-LLM linter for MCP tool definitions: audit tools from Rust, TypeScript, Python and Go source or a live server, get file:line findings and fix hints, and check multi-server stacks for name collisions.",
+  "author": {
+    "name": "utkuvolkanuzunhan",
+    "url": "https://github.com/utkuvolkanuzunhan"
+  },
+  "homepage": "https://github.com/utkuvolkanuzunhan/MCP-vol",
+  "repository": "https://github.com/utkuvolkanuzunhan/MCP-vol",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["mcp", "model-context-protocol", "linter", "static-analysis", "tool-definitions", "sarif"],
+  "network": {
+    "hosts": ["registry.npmjs.org"]
+  },
+  "mcpServers": {
+    "mcp-vol": {
+      "command": "npx",
+      "args": ["-y", "mcp-vol@0.2", "mcp"]
+    }
+  }
+}

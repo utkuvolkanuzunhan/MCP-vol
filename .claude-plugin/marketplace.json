@@ -1,0 +1,15 @@
+{
+  "name": "mcp-vol",
+  "description": "mcp-vol: deterministic linter for MCP tool definitions.",
+  "owner": {
+    "name": "utkuvolkanuzunhan",
+    "url": "https://github.com/utkuvolkanuzunhan"
+  },
+  "plugins": [
+    {
+      "name": "mcp-vol",
+      "source": "./",
+      "description": "Lint MCP tool definitions from source or a live server, with no LLM calls."
+    }
+  ]
+}
