@@ -224,8 +224,15 @@ function renderError(message) {
 function render(result) {
   const { report, apply, patches } = result;
   const s = report.summary;
-  const tierColor = tierVar(s.tier);
-  const lift = apply && apply.applied_patch_count > 0
+  // A source with a syntax error cannot run: the scanner may still read the same tools, so the
+  // score is withheld instead of showing an unchanged number for broken code.
+  const broken = result.score_valid === false;
+  const issues = result.syntax_issues || [];
+  const tierColor = broken ? "var(--tier-f)" : tierVar(s.tier);
+  const syntaxBox = broken
+    ? `<div class="error-box" role="alert"><strong>Syntax error: no score.</strong> This source would not compile or run as written, so the tools read from it may be missing or wrong. ${issues.map((i) => `Line ${esc(i.line)}, column ${esc(i.column)}: ${esc(i.message)}.`).join(" ")} Fix the code and audit again.</div>`
+    : "";
+  const lift = !broken && apply && apply.applied_patch_count > 0
     ? `<div class="lift"><span>Auto-fix: <strong>${apply.applied_patch_count}</strong> high-confidence patch${apply.applied_patch_count === 1 ? "" : "es"} lift the score <strong>${fmt(apply.score_before)} → ${fmt(apply.score_after)}</strong></span><button type="button" data-tab="fixed">See fixed catalog</button></div>`
     : "";
 
@@ -242,13 +249,14 @@ function render(result) {
   if (result.extracted_catalog) tabs.splice(3, 0, ["extracted", "Extracted tools", null]);
 
   els.output.innerHTML = `
+    ${syntaxBox}
     <div class="score-row">
-      <div class="score" style="--tier-color:${tierColor};--pct:${pct(s.overall_score)}">
-        <div class="score-inner"><div class="score-num">${fmt(s.overall_score)}</div><div class="score-sub">out of 5.00</div></div>
+      <div class="score" style="--tier-color:${tierColor};--pct:${broken ? 0 : pct(s.overall_score)}">
+        <div class="score-inner"><div class="score-num">${broken ? "—" : fmt(s.overall_score)}</div><div class="score-sub">${broken ? "syntax error" : "out of 5.00"}</div></div>
       </div>
       <div class="score-meta" style="--tier-color:${tierColor}">
         <div class="verdict">
-          <span class="pill tier">Tier ${esc(s.tier)}</span>
+          <span class="pill tier">${broken ? "No tier" : `Tier ${esc(s.tier)}`}</span>
           <span class="pill ${s.passed ? "pass" : "fail"}">${s.passed ? "PASS" : "FAIL"}</span>
         </div>
         <div class="muted small">${s.tool_count} tool${s.tool_count === 1 ? "" : "s"} · worst tool ${fmt(s.worst_tool_score)} · audited in ${result.elapsed_ms < 1 ? "<1" : fmt(result.elapsed_ms, 1)} ms in your browser</div>

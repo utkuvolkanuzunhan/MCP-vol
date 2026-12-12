@@ -822,6 +822,12 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                     "Verify the target file or directory path exists and is readable.",
                 )
             })?;
+            for issue in &scan_report.syntax_issues {
+                eprintln!(
+                    "warning: {}:{}:{}: {}; this file would not compile or run as written, so tools read from it may be missing or wrong",
+                    issue.file, issue.line, issue.column, issue.message
+                );
+            }
 
             if emit_catalog {
                 let out = if compact {

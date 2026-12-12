@@ -149,20 +149,23 @@ pub use ranker::{
 #[cfg(feature = "rmcp")]
 pub use rmcp_adapter::{assert_rmcp_tools_clean, audit_rmcp};
 pub use rules::all_rules;
-pub use source_scan::{scan_path, scan_source_str, SourceLanguage, SourceScanReport};
+pub use source_scan::{
+    check_source_syntax, scan_path, scan_source_str, SourceLanguage, SourceScanReport, SyntaxIssue,
+};
 
 /// Convenience one-line wildcard import for AI agents and test modules: `use mcp_vol::prelude::*;`.
 pub mod prelude {
     #[cfg(feature = "rmcp")]
     pub use crate::rmcp_adapter::{assert_rmcp_tools_clean, audit_rmcp};
     pub use crate::{
-        all_rules, apply_patches, assert_catalog_clean, audit_json, compare_rankers,
-        compose_catalogs, diff_reports, explain_query, json_schema_for, parse_mcp_client_config,
-        scan_path, scan_source_str, suggest_patches, ApplyReport, AuditConfig, AuditDiff,
-        AuditReport, Auditor, Bm25Index, Bm25Ranker, Catalog, ComposeReport, Dimension, EvalCase,
-        EvalReport, EvalSuite, Finding, HybridRanker, PatchConfidence, PatchSet, QueryExplanation,
-        RankedTool, Ranker, RankerComparison, RepairPlan, SchemaTarget, Severity, SourceLanguage,
-        SourceLocation, SourceScanReport, TfIdfRanker, Tier, ToolHints, ToolSpec,
+        all_rules, apply_patches, assert_catalog_clean, audit_json, check_source_syntax,
+        compare_rankers, compose_catalogs, diff_reports, explain_query, json_schema_for,
+        parse_mcp_client_config, scan_path, scan_source_str, suggest_patches, ApplyReport,
+        AuditConfig, AuditDiff, AuditReport, Auditor, Bm25Index, Bm25Ranker, Catalog,
+        ComposeReport, Dimension, EvalCase, EvalReport, EvalSuite, Finding, HybridRanker,
+        PatchConfidence, PatchSet, QueryExplanation, RankedTool, Ranker, RankerComparison,
+        RepairPlan, SchemaTarget, Severity, SourceLanguage, SourceLocation, SourceScanReport,
+        SyntaxIssue, TfIdfRanker, Tier, ToolHints, ToolSpec,
     };
 }
 

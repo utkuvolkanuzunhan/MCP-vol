@@ -257,7 +257,20 @@ pub fn json_schema_for(target: SchemaTarget) -> Value {
                 "files_scanned": { "type": "integer" },
                 "tools_discovered": { "type": "integer" },
                 "by_language": { "type": "object", "additionalProperties": { "type": "integer" } },
-                "tools": { "type": "array", "items": { "type": "object" } }
+                "tools": { "type": "array", "items": { "type": "object" } },
+                "syntax_issues": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["file", "line", "column", "message"],
+                        "properties": {
+                            "file": { "type": "string" },
+                            "line": { "type": "integer" },
+                            "column": { "type": "integer" },
+                            "message": { "type": "string" }
+                        }
+                    }
+                }
             }
         }),
         SchemaTarget::RankerComparison => json!({
