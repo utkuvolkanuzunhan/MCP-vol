@@ -125,44 +125,44 @@ jobs:
           generate_release_notes: true
           files: artifacts/*
 
-  # `npx mcp-vol`: five platform packages (mcp-vol-<os>-<cpu>) plus the `mcp-vol`
-  # launcher. Skipped until the NPM_TOKEN repository secret exists.
+  # `npx mcp-vol`: five platform packages (@vthepro/mcp-vol-<os>-<cpu>) plus the `mcp-vol`
+  # launcher, via npm trusted publishing (no token). Enabled by the PUBLISH_NPM repository variable.
   publish-npm:
     needs: build-artifacts
+    if: vars.PUBLISH_NPM == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # npm provenance
-    env:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+      id-token: write # npm trusted publishing (OIDC) + provenance; no NPM_TOKEN
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-        if: env.NPM_TOKEN != ''
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        if: env.NPM_TOKEN != ''
         with:
           path: artifacts
           merge-multiple: true
 
+      # Trusted publishing needs Node >= 22.14 and npm >= 11.5.1.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        if: env.NPM_TOKEN != ''
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
 
+      - name: Ensure npm >= 11.5.1
+        run: |
+          npm install -g npm@^11.5.1
+          npm --version
+
       - name: Build npm packages
-        if: env.NPM_TOKEN != ''
         run: |
           python3 packaging/build_packages.py check --tag-version "${GITHUB_REF_NAME#v}"
           python3 packaging/build_packages.py npm --version "${GITHUB_REF_NAME#v}" --artifacts artifacts --out dist/npm
 
+      # npm exchanges the GitHub OIDC token for a short-lived publish token: no secret,
+      # no 2FA code and no staged-package approval (trust is created with --allow-publish).
       - name: Publish (platform packages first, launcher last; already-published versions are skipped)
-        if: env.NPM_TOKEN != ''
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           DIST_TAG=latest
@@ -173,12 +173,8 @@ jobs:
               echo "skip: $name@$VERSION already published"
               continue
             fi
-            npm publish "$dir" --access public --provenance --tag "$DIST_TAG"
+            npm publish "$dir" --access public --tag "$DIST_TAG"
           done
-
-      - name: npm publishing not configured
-        if: env.NPM_TOKEN == ''
-        run: echo "::notice::NPM_TOKEN secret not set; skipping npm publish."
 
   # `uvx mcp-vol` / `pipx run mcp-vol`: one binary wheel per platform via PyPI
   # trusted publishing (no token). Enabled by the PUBLISH_PYPI repository variable.
