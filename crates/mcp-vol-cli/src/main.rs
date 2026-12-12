@@ -3,6 +3,7 @@ mod http_client;
 mod mcp_server;
 mod pagination;
 mod stdio_client;
+mod untrusted_text;
 mod write_back;
 
 use std::fs;
@@ -148,6 +149,9 @@ enum Commands {
         servers: Vec<String>,
 
         /// Path to a client MCP config (`claude_desktop_config.json`, `.mcp.json`, `.cursor/mcp.json`).
+        /// Every server's `command` is started as a local process with this shell's environment,
+        /// exactly like your MCP client would: only pass configs you trust (not one from a freshly
+        /// cloned repository you have not read).
         /// Only `command`/`args`/`url` are used; per-server `env`, `cwd`, and `headers` are not
         /// applied (servers inherit this shell's environment) and `"disabled": true` servers are skipped.
         #[arg(long)]
@@ -1724,7 +1728,19 @@ fn write_fixed_catalog(path: &Path, before: &Catalog, after: &Catalog) -> Result
 /// Writes `contents` to a sibling temp file, then renames it over `path`, so an interrupted or
 /// failed write (disk full, killed process) never leaves a truncated catalog behind. The
 /// original file's permissions are kept.
+///
+/// A catalog that is a symbolic link is written through to its target (the link stays a link),
+/// and the temp file is created with `create_new`, so a pre-planted file or link at the temp
+/// name is never followed or overwritten.
 fn write_atomically(path: &Path, contents: &str) -> io::Result<()> {
+    use std::io::Write;
+    let resolved;
+    let path = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        resolved = fs::canonicalize(path)?;
+        resolved.as_path()
+    } else {
+        path
+    };
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
@@ -1732,8 +1748,26 @@ fn write_atomically(path: &Path, contents: &str) -> io::Result<()> {
     tmp_name.push(name);
     tmp_name.push(format!(".mcp-vol-{}.tmp", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
+    let create_tmp = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+    };
+    let mut file = match create_tmp() {
+        Ok(f) => f,
+        // A stale temp file (or a planted link) from an earlier run: remove the entry itself,
+        // never what it points to, and create a fresh file.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs::remove_file(&tmp)?;
+            create_tmp()?
+        }
+        Err(e) => return Err(e),
+    };
     let result = (|| {
-        fs::write(&tmp, contents)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         if let Ok(meta) = fs::metadata(path) {
             fs::set_permissions(&tmp, meta.permissions())?;
         }

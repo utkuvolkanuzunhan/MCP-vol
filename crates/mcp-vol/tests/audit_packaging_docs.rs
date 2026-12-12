@@ -404,3 +404,42 @@ fn f25_docs_and_scaffolds_match_workspace_minor_version_and_current_behavior() {
         "SECURITY.md should state that any custom request header triggers the plain-HTTP warning"
     );
 }
+
+#[test]
+fn council_action_keeps_the_comment_token_away_from_the_audited_server() {
+    let action = read_repo_file("action.yml");
+    // The token only enters the step when the opt-in comment is on ...
+    assert!(
+        action.contains("GH_TOKEN: ${{ inputs.comment == 'true' && inputs.github-token || '' }}"),
+        "GH_TOKEN must only be set when `comment: true`"
+    );
+    // ... and every mcp-vol run (which may spawn the PR's own server) goes through the wrapper
+    // that removes it from the environment.
+    assert!(action.contains("env -u GH_TOKEN -u GITHUB_TOKEN mcp-vol \"$@\""));
+    for line in action.lines().map(str::trim) {
+        if line.contains("mcp-vol \"${SRC_ARGS[@]}\"") {
+            assert!(
+                line.contains("run_mcp_vol \"${SRC_ARGS[@]}\""),
+                "mcp-vol must run through run_mcp_vol: {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn council_action_installs_a_prebuilt_binary_only_with_a_matching_checksum() {
+    let action = read_repo_file("action.yml");
+    assert!(
+        action.contains("no checksum published for $base; not using it."),
+        "a missing .sha256 must fall back to the cargo build"
+    );
+    let verify = action
+        .split_once("verify_sha256() {")
+        .and_then(|(_, rest)| rest.split_once("\n          }"))
+        .map(|(body, _)| body)
+        .expect("verify_sha256 body");
+    assert!(
+        !verify.contains("return 0"),
+        "verify_sha256 must fail closed when no checksum tool exists"
+    );
+}

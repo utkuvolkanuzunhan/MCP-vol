@@ -46,7 +46,7 @@ inputs:
     required: false
     default: ""
   comment:
-    description: "Opt-in: post the report as a single pull request comment, updated in place on later pushes (`true` or `false`). Needs `permissions: pull-requests: write`; skipped with a notice on forks and non-PR events. Never fails the step."
+    description: "Opt-in: post the report as a single pull request comment, updated in place on later pushes (`true` or `false`). Needs `permissions: pull-requests: write`. On non-PR events it is skipped; on forks the token is read-only, so posting fails and a notice is printed. Never fails the step."
     required: false
     default: "false"
   footer:
@@ -54,7 +54,7 @@ inputs:
     required: false
     default: "true"
   github-token:
-    description: "Token used for the PR comment (only read when `comment: true`)."
+    description: "Token used for the PR comment (only passed to the step when `comment: true`, and never to the audited server)."
     required: false
     default: ${{ github.token }}
 
@@ -105,7 +105,8 @@ runs:
           fi
 
           verify_sha256() {
-            # $1 archive, $2 checksum file. A missing checksum tool skips the check.
+            # $1 archive, $2 checksum file. Fails closed: without a checksum tool the
+            # prebuilt binary is not used and the cargo build below takes over.
             local want got
             want="$(awk '{print tolower($1); exit}' "$2")"
             if command -v sha256sum >/dev/null 2>&1; then
@@ -113,7 +114,8 @@ runs:
             elif command -v shasum >/dev/null 2>&1; then
               got="$(shasum -a 256 "$1" | awk '{print $1}')"
             else
-              return 0
+              echo "::notice::mcp-vol: no sha256sum/shasum on this runner; not using the prebuilt binary."
+              return 1
             fi
             [ -n "$want" ] && [ "$want" = "$got" ]
           }
@@ -125,8 +127,12 @@ runs:
             if ! curl -fsL "$REPO_URL/releases/download/${TAG}/${base}" -o "$tmp/$base"; then
               rm -rf "$tmp"; return 1
             fi
-            if curl -fsL "$REPO_URL/releases/download/${TAG}/${base}.sha256" -o "$tmp/sum" \
-              && ! verify_sha256 "$tmp/$base" "$tmp/sum"; then
+            # A binary is only installed when its published checksum downloads and matches.
+            if ! curl -fsL "$REPO_URL/releases/download/${TAG}/${base}.sha256" -o "$tmp/sum"; then
+              echo "::notice::mcp-vol: no checksum published for $base; not using it."
+              rm -rf "$tmp"; return 1
+            fi
+            if ! verify_sha256 "$tmp/$base" "$tmp/sum"; then
               echo "::warning::mcp-vol: checksum mismatch for $base; not using it."
               rm -rf "$tmp"; return 1
             fi
@@ -136,7 +142,15 @@ runs:
               tar -xzf "$tmp/$base" -C "$tmp/x" || { rm -rf "$tmp"; return 1; }
               bin="mcp-vol"
             else
-              unzip -oq "$tmp/$base" -d "$tmp/x" || { rm -rf "$tmp"; return 1; }
+              # GitHub's Windows runners ship no `unzip` in Git Bash; PowerShell's
+              # Expand-Archive is always there.
+              if command -v unzip >/dev/null 2>&1; then
+                unzip -oq "$tmp/$base" -d "$tmp/x" || { rm -rf "$tmp"; return 1; }
+              else
+                powershell.exe -NoProfile -NonInteractive -Command \
+                  "Expand-Archive -LiteralPath '$(cygpath -w "$tmp/$base")' -DestinationPath '$(cygpath -w "$tmp/x")' -Force" \
+                  || { rm -rf "$tmp"; return 1; }
+              fi
               bin="mcp-vol.exe"
             fi
             if [ ! -f "$tmp/x/$bin" ]; then
@@ -184,7 +198,10 @@ runs:
         MCP_VOL_COMMENT: ${{ inputs.comment }}
         MCP_VOL_FOOTER: ${{ inputs.footer }}
         MCP_VOL_PR_NUMBER: ${{ github.event.pull_request.number }}
-        GH_TOKEN: ${{ inputs.github-token }}
+        # The token is only present when the opt-in comment is on, and `run_mcp_vol` strips it
+        # from the environment of mcp-vol and of any `stdio` server it starts: the audited
+        # code (often the pull request's own) never sees a write-capable token.
+        GH_TOKEN: ${{ inputs.comment == 'true' && inputs.github-token || '' }}
         # Inputs reach the script only through the environment, never spliced into its
         # text: quotes in `stdio` cannot break the script or run as shell code.
         INPUT_SCAN: ${{ inputs.scan }}
@@ -197,6 +214,9 @@ runs:
         INPUT_SARIF_OUTPUT: ${{ inputs.sarif-output }}
         INPUT_ALLOW_EMPTY: ${{ inputs.allow-empty }}
       run: |
+        run_mcp_vol() {
+          env -u GH_TOKEN -u GITHUB_TOKEN mcp-vol "$@"
+        }
         SRC_COUNT=0
         for _src in "$INPUT_SCAN" "$INPUT_FILE" "$INPUT_STDIO" "$INPUT_HTTP"; do
           if [ -n "$_src" ]; then
@@ -229,11 +249,11 @@ runs:
         fi
 
         if [ -n "$INPUT_SARIF_OUTPUT" ]; then
-          mcp-vol "${SRC_ARGS[@]}" --format sarif --fail-on none > "$INPUT_SARIF_OUTPUT"
+          run_mcp_vol "${SRC_ARGS[@]}" --format sarif --fail-on none > "$INPUT_SARIF_OUTPUT"
         fi
 
         STATUS=0
-        OUTPUT="$(mcp-vol "${SRC_ARGS[@]}" --format "$INPUT_FORMAT" --fail-on "$INPUT_FAIL_ON")" || STATUS=$?
+        OUTPUT="$(run_mcp_vol "${SRC_ARGS[@]}" --format "$INPUT_FORMAT" --fail-on "$INPUT_FAIL_ON")" || STATUS=$?
         echo "$OUTPUT"
         if [ "$INPUT_FORMAT" = "markdown" ] && [ -n "$GITHUB_STEP_SUMMARY" ]; then
           echo "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
@@ -255,7 +275,7 @@ runs:
             if [ "$INPUT_FORMAT" = "markdown" ]; then
               report="$OUTPUT"
             else
-              report="$(mcp-vol "${SRC_ARGS[@]}" --format markdown --fail-on "$INPUT_FAIL_ON" 2>/dev/null)" || [ $? -eq 1 ] || return 1
+              report="$(run_mcp_vol "${SRC_ARGS[@]}" --format markdown --fail-on "$INPUT_FAIL_ON" 2>/dev/null)" || [ $? -eq 1 ] || return 1
             fi
             marker="<!-- mcp-vol-pr-comment -->"
             if [ "${#report}" -gt 60000 ]; then

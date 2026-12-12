@@ -1,4 +1,5 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+use std::panic::AssertUnwindSafe;
 
 use mcp_vol::{
     all_rules, compose_catalogs, suggest_patches, AuditConfig, Auditor, Bm25Index, Catalog,
@@ -12,9 +13,40 @@ pub fn run_mcp_server() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
+    let mut input = stdin.lock();
+    let mut raw = Vec::new();
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res.map_err(|e| format!("stdin read error: {e}"))?;
+    loop {
+        raw.clear();
+        let read = (&mut input)
+            .take(MAX_REQUEST_LINE_BYTES + 1)
+            .read_until(b'\n', &mut raw)
+            .map_err(|e| format!("stdin read error: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        if read as u64 > MAX_REQUEST_LINE_BYTES {
+            // Skip the rest of the oversized line without buffering it, then answer once.
+            if !raw.ends_with(b"\n") {
+                discard_until_newline(&mut input)?;
+            }
+            write_json(
+                &mut out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!(
+                            "Invalid Request: message larger than {} MiB",
+                            MAX_REQUEST_LINE_BYTES / (1024 * 1024)
+                        )
+                    }
+                }),
+            )?;
+            continue;
+        }
+        let line = String::from_utf8_lossy(&raw);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -88,7 +120,22 @@ pub fn run_mcp_server() -> Result<(), String> {
                     "tools": server_tools()
                 }
             }),
-            "tools/call" => handle_tool_call(id_val, &params),
+            "tools/call" => {
+                // A bug triggered by one odd catalog must not take the whole server down.
+                let call = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    handle_tool_call(id_val.clone(), &params)
+                }));
+                call.unwrap_or_else(|_| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "error": {
+                            "code": -32603,
+                            "message": "Internal error while running the tool; please report the input that caused it"
+                        }
+                    })
+                })
+            }
             _ => json!({
                 "jsonrpc": "2.0",
                 "id": id_val,
@@ -103,6 +150,28 @@ pub fn run_mcp_server() -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Largest single JSON-RPC message accepted on stdin. Catalogs of thousands of tools are a
+/// few MiB; anything larger is refused instead of being buffered.
+const MAX_REQUEST_LINE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Consumes input up to and including the next newline (or end of input) in small chunks.
+fn discard_until_newline(input: &mut impl BufRead) -> Result<(), String> {
+    loop {
+        let buf = input
+            .fill_buf()
+            .map_err(|e| format!("stdin read error: {e}"))?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            input.consume(pos + 1);
+            return Ok(());
+        }
+        let len = buf.len();
+        input.consume(len);
+    }
 }
 
 /// MCP protocol revisions this server speaks, oldest first. Every revision since 2024-11-05
