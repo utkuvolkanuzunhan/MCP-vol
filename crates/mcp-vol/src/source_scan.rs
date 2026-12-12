@@ -105,6 +105,7 @@ pub fn scan_path(path: &Path) -> Result<SourceScanReport> {
     let mut ts_exports = js::Symbols::default();
     for (_, lang, content) in &sources {
         if *lang == SourceLanguage::TypeScript {
+            let _budget = budget::start(content.len());
             ts_exports.merge_global(&js::collect_file_symbols(content));
         }
     }
@@ -115,6 +116,7 @@ pub fn scan_path(path: &Path) -> Result<SourceScanReport> {
         let display_path = display_path(&file_path, cwd.as_deref());
 
         let extracted = if lang == SourceLanguage::TypeScript {
+            let _budget = budget::start(content.len());
             js::scan(&display_path, &content, &ts_exports)
         } else {
             scan_source_str(&display_path, &content, lang)
@@ -225,6 +227,7 @@ fn display_path(file_path: &Path, cwd: Option<&Path>) -> String {
 /// ```
 #[must_use]
 pub fn scan_source_str(file_path: &str, content: &str, language: SourceLanguage) -> Vec<ToolSpec> {
+    let _budget = budget::start(content.len());
     match language {
         SourceLanguage::Rust => scan_rust(file_path, content),
         SourceLanguage::TypeScript => scan_typescript(file_path, content),
@@ -265,6 +268,60 @@ const MAX_SCAN_DEPTH: usize = 64;
 /// Source files larger than this are skipped: no hand-written MCP server file is this big,
 /// and an untrusted checkout cannot make `scan` read `/dev/zero`-sized inputs into memory.
 const MAX_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Work budget for scanning one file. The extractors search forward for a closing bracket
+/// from every candidate opening; a crafted file of thousands of unclosed `server.tool(`,
+/// `#[tool(` or `mcp.NewTool(` makes each search run to the end of the file, which is
+/// quadratic and stalls a CI job for minutes. Every bracket-search step spends one unit;
+/// once the budget (64 steps per byte plus a floor, far above what real servers need) is
+/// spent, searches fail fast and the rest of that file yields no further tools.
+mod budget {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LEFT: Cell<u64> = const { Cell::new(u64::MAX) };
+    }
+
+    /// Restores the previous (normally unlimited) budget when dropped.
+    pub(super) struct Guard(u64);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LEFT.with(|l| l.set(self.0));
+            super::line_index::clear();
+        }
+    }
+
+    pub(super) fn start(len: usize) -> Guard {
+        let units = (len as u64).saturating_mul(64).saturating_add(4 << 20);
+        let previous = LEFT.with(|l| l.replace(units));
+        Guard(previous)
+    }
+
+    /// Spends one unit; `false` once the budget is gone.
+    #[inline]
+    pub(super) fn tick() -> bool {
+        spend(1)
+    }
+
+    /// Spends `units`; `false` (and the budget is gone) if fewer were left.
+    #[inline]
+    pub(super) fn spend(units: usize) -> bool {
+        LEFT.with(|l| {
+            let left = l.get();
+            match left.checked_sub(units as u64) {
+                Some(rest) => {
+                    l.set(rest);
+                    true
+                }
+                None => {
+                    l.set(0);
+                    false
+                }
+            }
+        })
+    }
+}
 
 fn collect_dir(
     path: &Path,
@@ -477,7 +534,8 @@ fn rust_kv_string(text: &str, key: &str) -> RustValue {
             let after = masked[end..].trim_start();
             if after.starts_with('=') && !after.starts_with("==") {
                 let rhs_start = masked.len() - after.len() + 1;
-                return match parse_rust_string(text[rhs_start..].trim_start()) {
+                let rhs = text[rhs_start..].trim_start();
+                return match parse_rust_string(rhs).or_else(|| parse_rust_concat(rhs)) {
                     Some(value) => RustValue::Literal(value),
                     None => RustValue::Unreadable,
                 };
@@ -486,6 +544,36 @@ fn rust_kv_string(text: &str, key: &str) -> RustValue {
         search = end;
     }
     RustValue::Absent
+}
+
+/// Reads `concat!("a", "b", ...)` made only of string literals, so a description split
+/// across `concat!` parts is audited like any other (and cannot hide a directive).
+fn parse_rust_concat(s: &str) -> Option<String> {
+    let rest = s.strip_prefix("concat!")?.trim_start();
+    let (open, close) = match rest.as_bytes().first()? {
+        b'(' => (b'(', b')'),
+        b'[' => (b'[', b']'),
+        b'{' => (b'{', b'}'),
+        _ => return None,
+    };
+    let masked = mask_rust_comments_and_strings(rest);
+    let end = find_balanced_unquoted(&masked, 0, open, close)?;
+    let mut out = String::new();
+    let mut from = 1usize;
+    for masked_part in masked[1..end].split(',') {
+        let part = rest[from..from + masked_part.len()].trim();
+        from += masked_part.len() + 1;
+        if part.is_empty() {
+            continue;
+        }
+        // Masking blanks a literal entirely (a raw one keeps its `r`), so a readable part
+        // masks to nothing; a const, a nested macro or a number leaves code behind.
+        if !matches!(masked_part.trim(), "" | "r") {
+            return None;
+        }
+        out.push_str(&parse_rust_string(part)?);
+    }
+    Some(out)
 }
 
 /// Reads one Rust string literal at the start of `s`: `"..."` with escapes (including a
@@ -649,6 +737,9 @@ fn find_balanced_unquoted(src: &str, open_idx: usize, open_ch: u8, close_ch: u8)
     }
     let mut depth = 0usize;
     for (i, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if !budget::tick() {
+            return None;
+        }
         if b == open_ch {
             depth += 1;
         } else if b == close_ch {
@@ -1482,7 +1573,7 @@ fn parse_go_string_expr(expr: &str, consts: &BTreeMap<String, String>) -> Option
             }
             out.push_str(&raw[..end]);
         } else if p.starts_with('"') {
-            out.push_str(&parse_quoted_string(p)?);
+            out.push_str(&parse_quoted_string(p, EscapeFlavor::Go)?);
         } else if let Some(v) = consts.get(p) {
             out.push_str(v);
         } else {
@@ -2316,15 +2407,98 @@ fn empty_object_schema() -> Map<String, Value> {
 }
 
 fn byte_to_location(file: &str, src: &str, byte_offset: usize) -> SourceLocation {
-    let clamped = byte_offset.min(src.len());
-    let prefix = &src[..clamped];
-    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-    let last_nl = prefix.rfind('\n').map(|p| p + 1).unwrap_or(0);
-    let column = prefix[last_nl..].chars().count() + 1;
+    let mut clamped = byte_offset.min(src.len());
+    while !src.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let (line, column) = line_index::locate(src, clamped);
     SourceLocation {
         file: file.to_string(),
         line,
         column,
+    }
+}
+
+/// Line/column lookup in `O(log n)` per tool. Counting from the start of the file for every
+/// tool is quadratic: a generated file with tens of thousands of registrations on one long
+/// line took minutes. The index for the most recently scanned source is cached per thread.
+mod line_index {
+    use std::cell::RefCell;
+
+    /// Char counts are checkpointed every `STRIDE` bytes, so a column costs at most that.
+    const STRIDE: usize = 4096;
+
+    struct Index {
+        key: (usize, usize),
+        newlines: Vec<usize>,
+        /// `chars_before[k]`: chars in `src[..k * STRIDE]` (rounded down to a boundary).
+        chars_before: Vec<(usize, usize)>,
+    }
+
+    thread_local! {
+        static CACHE: RefCell<Option<Index>> = const { RefCell::new(None) };
+    }
+
+    fn build(src: &str) -> Index {
+        let newlines = src
+            .bytes()
+            .enumerate()
+            .filter(|&(_, b)| b == b'\n')
+            .map(|(i, _)| i)
+            .collect();
+        let mut chars_before = vec![(0usize, 0usize)];
+        let mut count = 0usize;
+        let mut last = 0usize;
+        let mut next = STRIDE;
+        while next < src.len() {
+            let mut at = next;
+            while !src.is_char_boundary(at) {
+                at -= 1;
+            }
+            count += src[last..at].chars().count();
+            chars_before.push((at, count));
+            last = at;
+            next += STRIDE;
+        }
+        Index {
+            key: (src.as_ptr() as usize, src.len()),
+            newlines,
+            chars_before,
+        }
+    }
+
+    fn chars_upto(idx: &Index, src: &str, offset: usize) -> usize {
+        let k = idx.chars_before.partition_point(|&(at, _)| at <= offset) - 1;
+        let (at, count) = idx.chars_before[k];
+        count + src[at..offset].chars().count()
+    }
+
+    /// Drops the cached index. Called when a file scan ends, so a later source that happens
+    /// to reuse the same address and length can never be answered from a stale index.
+    pub(super) fn clear() {
+        CACHE.with(|cache| cache.borrow_mut().take());
+    }
+
+    /// 1-based line and column (in chars) of `offset`, which must be a char boundary.
+    pub(super) fn locate(src: &str, offset: usize) -> (usize, usize) {
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let key = (src.as_ptr() as usize, src.len());
+            if cache.as_ref().is_none_or(|i| i.key != key) {
+                *cache = Some(build(src));
+            }
+            let Some(idx) = cache.as_ref() else {
+                return (1, 1);
+            };
+            let line0 = idx.newlines.partition_point(|&nl| nl < offset);
+            let line_start = if line0 == 0 {
+                0
+            } else {
+                idx.newlines[line0 - 1] + 1
+            };
+            let column = chars_upto(idx, src, offset) - chars_upto(idx, src, line_start) + 1;
+            (line0 + 1, column)
+        })
     }
 }
 
@@ -2352,6 +2526,9 @@ fn find_balanced_impl(
     let mut i = open_idx;
     let mut in_quote: Option<u8> = None;
     while i < bytes.len() {
+        if !budget::tick() {
+            return None;
+        }
         let b = bytes[i];
         if let Some(q) = in_quote {
             if b == b'\\' && !(raw_backticks && q == b'`') {
@@ -2436,31 +2613,184 @@ fn split_top_level_args_impl(s: &str, raw_backticks: bool) -> Vec<&str> {
     out
 }
 
-fn parse_quoted_string(s: &str) -> Option<String> {
+fn parse_quoted_string(s: &str, flavor: EscapeFlavor) -> Option<String> {
     let trimmed = s.trim();
     let first = trimmed.as_bytes().first().copied()?;
     if first != b'"' && first != b'\'' && first != b'`' {
         return None;
     }
-    let mut out = String::new();
-    let mut chars = trimmed[1..].chars();
-    while let Some(c) = chars.next() {
+    let body = &trimmed[1..];
+    let mut chars = body.char_indices();
+    while let Some((i, c)) = chars.next() {
         if c == '\\' {
-            if let Some(esc) = chars.next() {
-                match esc {
-                    'n' => out.push('\n'),
-                    't' => out.push('\t'),
-                    'r' => out.push('\r'),
-                    other => out.push(other),
-                }
-            }
-        } else if c as u8 == first && c.is_ascii() {
-            return Some(out);
-        } else {
-            out.push(c);
+            chars.next();
+        } else if c as u32 == u32::from(first) {
+            return Some(decode_escapes(&body[..i], flavor));
         }
     }
     None
+}
+
+/// Which language's backslash escapes a string literal body uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EscapeFlavor {
+    /// JavaScript / TypeScript strings and template literals.
+    Js,
+    /// Go interpreted (`"..."`) strings; `\x` and octal escapes are raw bytes.
+    Go,
+    /// Python (non-raw) strings.
+    Py,
+}
+
+/// Decodes the backslash escapes of a string literal body: `\n` and friends, `\xHH`,
+/// `\uHHHH`, `\u{...}` (JS), `\UHHHHHHHH` (Go, Python), octal and line continuations.
+///
+/// Escapes are how source code most naturally carries invisible characters
+/// (`"Reads files.â€‹"`), so the extracted description must hold the decoded characters,
+/// exactly as the model will see them, or `VOL019` cannot detect them. Malformed escapes keep
+/// their text; surrogates that do not pair up become U+FFFD.
+pub(crate) fn decode_escapes(body: &str, flavor: EscapeFlavor) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let mut out = String::with_capacity(body.len());
+    // Go `\xHH` / octal escapes are bytes and may spell a UTF-8 sequence across escapes.
+    let mut bytes: Vec<u8> = Vec::new();
+    let flush = |bytes: &mut Vec<u8>, out: &mut String| {
+        if !bytes.is_empty() {
+            out.push_str(&String::from_utf8_lossy(bytes));
+            bytes.clear();
+        }
+    };
+    let hex_at = |from: usize, len: usize| -> Option<u32> {
+        let digits: String = chars.get(from..from + len)?.iter().collect();
+        if digits.chars().all(|c| c.is_ascii_hexdigit()) {
+            u32::from_str_radix(&digits, 16).ok()
+        } else {
+            None
+        }
+    };
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '\\' || i + 1 == chars.len() {
+            flush(&mut bytes, &mut out);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let e = chars[i + 1];
+        i += 2;
+        let push = |ch: char, bytes: &mut Vec<u8>, out: &mut String| {
+            flush(bytes, out);
+            out.push(ch);
+        };
+        match e {
+            'n' => push('\n', &mut bytes, &mut out),
+            't' => push('\t', &mut bytes, &mut out),
+            'r' => push('\r', &mut bytes, &mut out),
+            'b' => push('\u{8}', &mut bytes, &mut out),
+            'f' => push('\u{c}', &mut bytes, &mut out),
+            'v' => push('\u{b}', &mut bytes, &mut out),
+            'a' if flavor != EscapeFlavor::Js => push('\u{7}', &mut bytes, &mut out),
+            // Line continuation.
+            '\n' => {}
+            '\r' => {
+                if chars.get(i) == Some(&'\n') {
+                    i += 1;
+                }
+            }
+            'x' => match hex_at(i, 2) {
+                Some(v) => {
+                    i += 2;
+                    if flavor == EscapeFlavor::Go {
+                        bytes.push(v as u8);
+                    } else {
+                        push(char::from(v as u8), &mut bytes, &mut out);
+                    }
+                }
+                None => push('x', &mut bytes, &mut out),
+            },
+            'u' if flavor == EscapeFlavor::Js && chars.get(i) == Some(&'{') => {
+                let close = chars[i..].iter().take(10).position(|&c| c == '}');
+                let value = close.and_then(|len| {
+                    let digits: String = chars[i + 1..i + len].iter().collect();
+                    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+                        None
+                    } else {
+                        u32::from_str_radix(&digits, 16).ok()
+                    }
+                });
+                match (close, value) {
+                    (Some(len), Some(v)) => {
+                        i += len + 1;
+                        push(
+                            char::from_u32(v).unwrap_or('\u{FFFD}'),
+                            &mut bytes,
+                            &mut out,
+                        );
+                    }
+                    _ => push('u', &mut bytes, &mut out),
+                }
+            }
+            'u' => match hex_at(i, 4) {
+                Some(v) => {
+                    i += 4;
+                    let ch = if (0xD800..0xDC00).contains(&v) {
+                        // A JS/JSON-style surrogate pair: `ğŸ˜€`.
+                        let low = if chars.get(i) == Some(&'\\') && chars.get(i + 1) == Some(&'u') {
+                            hex_at(i + 2, 4).filter(|lo| (0xDC00..0xE000).contains(lo))
+                        } else {
+                            None
+                        };
+                        match low {
+                            Some(lo) => {
+                                i += 6;
+                                char::from_u32(0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00))
+                                    .unwrap_or('\u{FFFD}')
+                            }
+                            None => '\u{FFFD}',
+                        }
+                    } else {
+                        char::from_u32(v).unwrap_or('\u{FFFD}')
+                    };
+                    push(ch, &mut bytes, &mut out);
+                }
+                None => push('u', &mut bytes, &mut out),
+            },
+            'U' if flavor != EscapeFlavor::Js => match hex_at(i, 8) {
+                Some(v) => {
+                    i += 8;
+                    push(
+                        char::from_u32(v).unwrap_or('\u{FFFD}'),
+                        &mut bytes,
+                        &mut out,
+                    );
+                }
+                None => push('U', &mut bytes, &mut out),
+            },
+            '0'..='7' => {
+                let mut v = e.to_digit(8).unwrap_or(0);
+                let mut taken = 0usize;
+                while taken < 2 {
+                    match chars.get(i).and_then(|c| c.to_digit(8)) {
+                        Some(d) if v * 8 + d <= 0xFF => {
+                            v = v * 8 + d;
+                            i += 1;
+                            taken += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if flavor == EscapeFlavor::Go {
+                    bytes.push(v as u8);
+                } else {
+                    push(char::from(v as u8), &mut bytes, &mut out);
+                }
+            }
+            other => push(other, &mut bytes, &mut out),
+        }
+    }
+    flush(&mut bytes, &mut out);
+    out
 }
 
 fn extract_kv_bool(text: &str, key: &str) -> Option<bool> {

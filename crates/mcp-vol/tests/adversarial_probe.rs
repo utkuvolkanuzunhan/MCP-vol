@@ -219,6 +219,113 @@ fn timed<F: FnOnce() + Send + 'static>(out: &mut String, label: &str, f: F) {
     }
 }
 
+fn catalog_of(n: usize) -> String {
+    let tools: Vec<Value> = (0..n)
+        .map(|i| {
+            json!({
+                "name": format!("search_items_{i}"),
+                "description": format!("Searches items in collection {i} by keyword and returns matching rows. Use for item lookup."),
+                "inputSchema": {"type":"object","properties":{"q":{"type":"string","description":"Keyword."}}}
+            })
+        })
+        .collect();
+    json!({ "tools": tools }).to_string()
+}
+
+fn probe_catalog_timing(out: &mut String) {
+    writeln!(out, "## Catalog timing (debug build)").unwrap();
+    for n in [250, 500, 1000, 2000] {
+        let raw = catalog_of(n);
+        let catalog = Catalog::from_mcp_json(&raw).unwrap();
+        let c = catalog.clone();
+        timed(out, &format!("audit {n} tools"), move || {
+            let _ = Auditor::default().audit(&c);
+        });
+        let c = catalog.clone();
+        timed(out, &format!("apply patches {n} tools"), move || {
+            let _ = apply_patches(&c, &AuditConfig::default(), PatchConfidence::Medium);
+        });
+        timed(out, &format!("adversarial eval {n} tools"), move || {
+            let s = EvalSuite::generate_adversarial(&catalog);
+            let _ = s.run(&catalog, &Bm25Ranker::default(), 3);
+        });
+    }
+    for mb in [1usize, 5] {
+        let huge = "word ".repeat(200_000 * mb);
+        let raw =
+            json!({"tools":[{"name":"big","description":huge,"inputSchema":{"type":"object"}}]})
+                .to_string();
+        timed(out, &format!("audit {mb}MB description"), move || {
+            let _ = audit_json(&raw);
+        });
+    }
+    let varied: String = (0..200_000).map(|i| format!("w{i} ")).collect();
+    let raw =
+        json!({"tools":[{"name":"big","description":varied,"inputSchema":{"type":"object"}}]})
+            .to_string();
+    timed(out, "audit 1.4MB distinct-word description", move || {
+        let _ = audit_json(&raw);
+    });
+}
+
+fn probe_scan_timing_extra(out: &mut String) {
+    writeln!(out, "## More scanner timing").unwrap();
+    let cases: Vec<(&str, SourceLanguage, String)> = vec![
+        (
+            "ts inputSchema keys x100k",
+            SourceLanguage::TypeScript,
+            "{ inputSchema: ".repeat(100_000),
+        ),
+        (
+            "ts valid tools x20k",
+            SourceLanguage::TypeScript,
+            "server.tool(\"t\", \"Reads.\", {}, async () => ({}));".repeat(20_000),
+        ),
+        (
+            "ts valid tools one line x20k",
+            SourceLanguage::TypeScript,
+            "server.tool(\"t\", \"Reads.\", {}, h);".repeat(20_000),
+        ),
+        (
+            "py valid tools x10k",
+            SourceLanguage::Python,
+            "@mcp.tool()\ndef t(path: str) -> str:\n    \"\"\"Reads.\"\"\"\n    return ''\n"
+                .repeat(10_000),
+        ),
+        (
+            "py def without colon x50k",
+            SourceLanguage::Python,
+            "@mcp.tool()\ndef t(path: str)\n".repeat(50_000),
+        ),
+        (
+            "rs valid tools x10k",
+            SourceLanguage::Rust,
+            "#[tool(description = \"Reads.\")]\nasync fn t(&self) -> String { String::new() }\n"
+                .repeat(10_000),
+        ),
+        (
+            "go valid tools x10k",
+            SourceLanguage::Go,
+            "var t = mcp.NewTool(\"t\", mcp.WithDescription(\"Reads.\"))\n".repeat(10_000),
+        ),
+        (
+            "go func search x50k",
+            SourceLanguage::Go,
+            "mcp.AddTool(s, &mcp.Tool{Name: \"t\"}, h)\n".repeat(50_000),
+        ),
+    ];
+    for (label, lang, src) in cases {
+        timed(
+            out,
+            &format!("scan {label} ({} KB)", src.len() / 1024),
+            move || {
+                let tools = scan_source_str("big", &src, lang);
+                std::hint::black_box(tools.len());
+            },
+        );
+    }
+}
+
 fn probe_timing(out: &mut String) {
     writeln!(out, "## Timing (debug build)").unwrap();
     for (label, unit) in [
@@ -249,36 +356,6 @@ fn probe_timing(out: &mut String) {
             );
         }
     }
-    let tools: Vec<Value> = (0..2000)
-        .map(|i| {
-            json!({
-                "name": format!("search_items_{i}"),
-                "description": format!("Searches items in collection {i} by keyword and returns matching rows. Use for item lookup."),
-                "inputSchema": {"type":"object","properties":{"q":{"type":"string","description":"Keyword."}}}
-            })
-        })
-        .collect();
-    let raw = json!({ "tools": tools }).to_string();
-    let catalog = Catalog::from_mcp_json(&raw).unwrap();
-    timed(out, "audit 2000 similar tools", move || {
-        let _ = audit_json(&raw);
-    });
-    let c1 = catalog.clone();
-    timed(out, "suggest+apply 2000 tools", move || {
-        let r = Auditor::default().audit(&c1);
-        let _ = suggest_patches(&c1, &r);
-        let _ = apply_patches(&c1, &AuditConfig::default(), PatchConfidence::Medium);
-    });
-    timed(out, "adversarial eval 2000 tools", move || {
-        let s = EvalSuite::generate_adversarial(&catalog);
-        let _ = s.run(&catalog, &Bm25Ranker::default(), 3);
-    });
-    let huge = "word ".repeat(1_000_000);
-    let raw = json!({"tools":[{"name":"big","description":huge,"inputSchema":{"type":"object"}}]})
-        .to_string();
-    timed(out, "audit 5MB description", move || {
-        let _ = audit_json(&raw);
-    });
     let mut props = serde_json::Map::new();
     for i in 0..20_000 {
         props.insert(format!("p{i}"), json!({"type":"string"}));
@@ -345,6 +422,8 @@ fn adversarial_probe_report() {
     probe_vol019(&mut out);
     probe_scanners(&mut out);
     probe_patches(&mut out);
+    probe_catalog_timing(&mut out);
     probe_timing(&mut out);
+    probe_scan_timing_extra(&mut out);
     panic!("PROBE REPORT\n{out}");
 }
