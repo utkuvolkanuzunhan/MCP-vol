@@ -70,8 +70,10 @@ class NpmTest(unittest.TestCase):
             self.assertEqual(len(dirs), len(bp.TARGETS) + 1)
 
             for row in bp.TARGETS:
-                pkg = tmp / "out" / bp.npm_platform_name(row)
+                pkg = tmp / "out" / bp.npm_platform_dir(row)
                 manifest = json.loads((pkg / "package.json").read_text())
+                self.assertEqual(manifest["name"], bp.npm_platform_name(row))
+                self.assertTrue(manifest["name"].startswith(bp.NPM_SCOPE + "/"))
                 self.assertEqual(manifest["version"], VERSION)
                 self.assertEqual(manifest["os"], [row["npm_os"]])
                 self.assertEqual(manifest["cpu"], [row["npm_cpu"]])
@@ -90,7 +92,7 @@ class NpmTest(unittest.TestCase):
 
     def test_launcher_resolves_package_names_built_here(self):
         launcher = (bp.PACKAGING / "npm" / "mcp-vol.js").read_text()
-        self.assertIn("`mcp-vol-${process.platform}-${process.arch}`", launcher)
+        self.assertIn(f"`{bp.NPM_SCOPE}/mcp-vol-${{process.platform}}-${{process.arch}}`", launcher)
         node_names = {(r["npm_os"], r["npm_cpu"]) for r in bp.TARGETS}
         self.assertLessEqual(node_names, {(o, c) for o in ("linux", "darwin", "win32") for c in ("x64", "arm64")})
 
