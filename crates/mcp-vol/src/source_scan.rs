@@ -98,7 +98,7 @@ pub fn scan_path(path: &Path) -> Result<SourceScanReport> {
 
     let sources: Vec<(std::path::PathBuf, SourceLanguage, String)> = files
         .into_iter()
-        .filter_map(|(p, lang)| fs::read_to_string(&p).ok().map(|c| (p, lang, c)))
+        .filter_map(|(p, lang)| read_bounded_source(&p).map(|c| (p, lang, c)))
         .collect();
     // TypeScript tools often build schemas from helpers exported by sibling files
     // (`import { SEARCH_TYPES } from "./searchType.js"`): make those bindings visible.
@@ -132,6 +132,25 @@ pub fn scan_path(path: &Path) -> Result<SourceScanReport> {
         by_language,
         tools,
     })
+}
+
+/// Reads a UTF-8 source file of at most [`MAX_SOURCE_FILE_BYTES`]; larger, unreadable or
+/// non-UTF-8 files are skipped. The read itself is capped too, so a file that grows (or a
+/// device posing as a file) cannot exceed the limit between the size check and the read.
+fn read_bounded_source(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_SOURCE_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_SOURCE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_SOURCE_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 /// The path reported in `source_location.file`: the scanned path as the caller gave it,
@@ -238,17 +257,45 @@ fn collect_source_files(
         }
         return Ok(());
     }
+    collect_dir(path, out, 0, SKIP_DIRS)
+}
 
+/// Deepest directory level below the scanned root that is still walked.
+const MAX_SCAN_DEPTH: usize = 64;
+/// Source files larger than this are skipped: no hand-written MCP server file is this big,
+/// and an untrusted checkout cannot make `scan` read `/dev/zero`-sized inputs into memory.
+const MAX_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn collect_dir(
+    path: &Path,
+    out: &mut Vec<(std::path::PathBuf, SourceLanguage)>,
+    depth: usize,
+    skip_dirs: &[&str],
+) -> Result<()> {
+    if depth > MAX_SCAN_DEPTH {
+        return Ok(());
+    }
     for entry in fs::read_dir(path)? {
         let entry = entry?;
+        // `DirEntry::file_type` does not follow symbolic links: a link inside the scanned tree
+        // is never walked or read, so `loop -> .` cannot recurse forever and `x.ts -> /dev/zero`
+        // cannot be read. Only the root path the caller names may itself be a link.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let p = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if p.is_dir() {
-            if SKIP_DIRS.contains(&name_str.as_ref()) {
+        if file_type.is_dir() {
+            if skip_dirs.contains(&name_str.as_ref()) {
                 continue;
             }
-            collect_source_files(&p, out)?;
+            collect_dir(&p, out, depth + 1, skip_dirs)?;
+        } else if !file_type.is_file() {
+            continue;
         } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
             // Go `_test.go` files only compile under `go test`, so their tools never reach the wire.
             if name_str.ends_with("_test.go") {
