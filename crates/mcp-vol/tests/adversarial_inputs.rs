@@ -376,7 +376,11 @@ fn large_generated_sources_keep_every_tool_and_exact_locations() {
         .and_then(|t| t.source_location.clone())
         .unwrap();
     assert_eq!(last.line, 1);
-    assert_eq!(last.column, 19_999 * unit.chars().count() + 1);
+    // The location points at `.tool(`, six chars into each `server.tool(` call.
+    assert_eq!(
+        last.column,
+        19_999 * unit.chars().count() + "server".len() + 1
+    );
 
     let unit = "@mcp.tool()\ndef t(path: str) -> str:\n    \"\"\"Reads.\"\"\"\n    return ''\n";
     let src = unit.repeat(10_000);
