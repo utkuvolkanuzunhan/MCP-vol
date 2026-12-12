@@ -910,7 +910,9 @@ mod tests {
             ("ftp://example.com/mcp?api_key=s3cr3t", "s3cr3t"),
             ("http://:80/mcp?token=s3cr3t", "s3cr3t"),
         ] {
-            let err = parse_url(url).err().expect("invalid URL");
+            let Err(err) = parse_url(url) else {
+                panic!("{url} should be rejected")
+            };
             assert!(!err.contains(secret), "{err}");
         }
         assert_eq!(
